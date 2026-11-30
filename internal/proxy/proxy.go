@@ -258,7 +258,7 @@ func (p *Proxy) Start() error {
 // Stop gracefully shuts the proxy down.
 func (p *Proxy) Stop(ctx context.Context) error {
 	p.mu.Lock()
-	srv := p.server
+	srv, ln := p.server, p.listener
 	p.running = false
 	p.mu.Unlock()
 	if srv == nil {
@@ -271,7 +271,14 @@ func (p *Proxy) Stop(ctx context.Context) error {
 	p.interceptor.SetEnabled(false)
 	p.interceptor.SetInterceptResponses(false)
 	p.interceptor.ForwardAll()
-	return srv.Shutdown(ctx)
+	err := srv.Shutdown(ctx)
+	// Shutdown only closes listeners Serve has picked up. Right after Start,
+	// Serve's goroutine may not have run yet, and the socket would stay bound
+	// until it does; close it here so the port is free once Stop returns.
+	if ln != nil {
+		_ = ln.Close()
+	}
+	return err
 }
 
 // handle is the top-level HTTP handler. CONNECT establishes an HTTPS tunnel we

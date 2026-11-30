@@ -164,6 +164,33 @@ To see HTTPS traffic, also
 
 <br clear="right">
 
+## Phones and tablets
+
+Kanca can intercept a phone or tablet on the same Wi-Fi. In **CA / Settings →
+Browser setup → Phone or tablet**, tick **Allow devices on my network**: Kanca
+restarts on every network interface, keeping its port, and shows the address
+to use and a QR code. From the CLI, start it with `-addr 0.0.0.0:8080`; it
+prints the address.
+
+1. On the phone, join the same Wi-Fi and set the network's proxy to
+   **Manual**, with the address Kanca shows (iPhone: *Settings → Wi-Fi → ⓘ →
+   Configure Proxy*; Android: edit the network → *Advanced → Proxy*).
+2. Open `http://kanca/` on the phone (or scan the QR code) and install the
+   certificate. The page has the steps: on iOS, install the downloaded profile
+   and then turn on full trust under *Settings → General → About →
+   Certificate Trust Settings*; on Android, *Settings → Security → Encryption
+   & credentials → Install a certificate → CA certificate*.
+
+Browsers, and apps that trust the device's certificate store, then show their
+HTTPS traffic in Kanca. **Apps that pin their certificates, and most Android
+apps (which ignore certificates you install since Android 7), won't**: getting
+at those means patching the app, which is outside what Kanca does.
+
+While devices are allowed, anyone on the network can use Kanca as a proxy, so
+use it on networks you trust, untick the option when you're done and set the
+phone's proxy back to *Off*. The AI assistant endpoint stays on this computer
+either way.
+
 ## AI assistant (MCP)
 
 ![AI Assistant tab: Claude's steps in Kanca, from reading the captured traffic to confirming an IDOR and a SQL injection](assets/screenshots/ai.png)
@@ -256,7 +283,7 @@ the [CLI](#quick-start--headless-cli) and prints the commands to connect.
 | **Save / import / export** | Save a full session (flows, rules, findings, scope) to a project file and reopen it later; export captured traffic as HAR 1.2 and import HAR captures from other tools. |
 | **WebSocket support** | `ws://` and `wss://` upgrades are bridged transparently (they used to break, since `Upgrade`/`Connection` are stripped as hop-by-hop for ordinary HTTP) with a live, per-connection frame log — hand-rolled RFC 6455 framing, no dependency. |
 | **AI assistant (MCP)** | Lets [Claude](#ai-assistant-mcp) read captured traffic, send requests and run scans against your targets, and report findings, with secrets masked and every step shown. |
-| **Browser setup** | [Open browser](#one-click-browser) launches a pre-configured, isolated Chrome/Edge/Brave profile where HTTPS works without installing the CA; a [browser extension](#browser-extension) routes your own browser; and `http://kanca/` — served by the proxy itself, never forwarded or recorded — offers the root CA for download. |
+| **Browser setup** | [Open browser](#one-click-browser) launches a pre-configured, isolated Chrome/Edge/Brave profile where HTTPS works without installing the CA; a [browser extension](#browser-extension) routes your own browser; `http://kanca/` — served by the proxy itself, never forwarded or recorded — offers the root CA for download; and [phones and tablets](#phones-and-tablets) on the same Wi-Fi can be routed through Kanca, with a QR code to their setup page. |
 
 ## Architecture
 
@@ -281,6 +308,7 @@ kanca/                      core module — pure Go standard library, no deps
 │   ├── mcp/                MCP server for AI assistants (+ stdio bridge)
 │   ├── diff/               line-oriented text diff (repeater response compare)
 │   ├── jwt/                JWT decode/verify/forge (HS256/384/512 and none)
+│   ├── qr/                 QR code encoder for the phone setup page
 │   ├── har/                HAR 1.2 export and import
 │   ├── project/            save/load a session (flows, rules, findings, scope)
 │   └── wordlist/           Intruder payload lists (built-ins + your saved ones)
@@ -317,7 +345,7 @@ Flags:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `-addr` | `127.0.0.1:8080` | proxy listen address |
+| `-addr` | `127.0.0.1:8080` | proxy listen address; `0.0.0.0:8080` lets [phones and tablets](#phones-and-tablets) on the network connect |
 | `-cadir` | `~/.kanca` | where the root CA is stored |
 | `-export-ca PATH` | — | write the root certificate to `PATH` and exit |
 | `-insecure-upstream` | `true` | skip verification of upstream server certs |
@@ -373,8 +401,8 @@ Shipped recently: request comparer, JWT workbench, finding triage workflow,
 history annotations and filter presets, CSRF PoC generation, Intruder
 pause/resume/delay/extract, `§…§` Intruder positions, DELETE opt-in and
 insertion-point toggles for site scans, richer HAR exports, the
-ActiveScan++ checks, passive DOM-XSS detection, SSRF active-scan checks, and
-a wordlist manager for Intruder.
+ActiveScan++ checks, passive DOM-XSS detection, SSRF active-scan checks, a
+wordlist manager for Intruder, and phone and tablet setup.
 
 Possible future work: authentication/session handling helpers (login macros,
 multi-user contexts), spidering/AJAX crawling,

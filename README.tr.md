@@ -169,6 +169,33 @@ HTTPS trafiğini görmek için ayrıca
 
 <br clear="right">
 
+## Telefonlar ve tabletler
+
+Kanca aynı Wi-Fi'deki bir telefonun ya da tabletin trafiğini de yakalayabilir.
+**CA / Settings → Browser setup → Phone or tablet** kartında **Allow devices on
+my network** kutusunu işaretleyin: Kanca portunu koruyarak tüm ağ
+arayüzlerinde yeniden başlar ve kullanılacak adresi bir QR koduyla gösterir.
+CLI'da `-addr 0.0.0.0:8080` ile başlatın; adresi yazdırır.
+
+1. Telefonda aynı Wi-Fi'ye bağlanın ve ağın proxy ayarını Kanca'nın gösterdiği
+   adresle **Manual** yapın (iPhone: *Ayarlar → Wi-Fi → ⓘ → Proxy'yi
+   Yapılandır*; Android: ağı düzenle → *Gelişmiş → Proxy*).
+2. Telefonda `http://kanca/` adresini açın (ya da QR kodu okutun) ve
+   sertifikayı kurun. Adımlar sayfada var: iOS'ta indirilen profili kurduktan
+   sonra *Ayarlar → Genel → Hakkında → Sertifika Güven Ayarları*'ndan tam
+   güveni açın; Android'de *Ayarlar → Güvenlik → Şifreleme ve kimlik bilgileri
+   → Sertifika yükle → CA sertifikası*.
+
+Bundan sonra tarayıcıların ve cihazın sertifika deposuna güvenen uygulamaların
+HTTPS trafiği Kanca'da görünür. **Sertifika pinning yapan uygulamalar ve
+Android'deki çoğu uygulama (Android 7'den beri sizin kurduğunuz sertifikalara
+güvenmezler) görünmez**: bunlar için uygulamayı yamalamak gerekir, bu da
+Kanca'nın kapsamı dışında.
+
+Cihazlara izin verildiği sürece ağdaki herkes Kanca'yı proxy olarak
+kullanabilir; bu yüzden güvendiğiniz ağlarda kullanın, işiniz bitince kutuyu
+kaldırın ve telefonun proxy ayarını *Kapalı*'ya döndürün. AI asistanı uç noktası
+her durumda yalnızca bu bilgisayarda kalır.
 
 ## AI asistanı (MCP)
 
@@ -267,7 +294,7 @@ Arayüz olmadan, `kanca -scope shop.example -mcp` aynı uç noktayı
 | **Kaydet / içe-dışa aktar** | Tam bir oturumu (flow'lar, kurallar, bulgular, kapsam) bir proje dosyasına kaydedip sonra tekrar açın; yakalanan trafiği HAR 1.2 olarak dışa aktarın ve başka araçlardan HAR yakalamalarını içe aktarın. |
 | **WebSocket desteği** | `ws://` ve `wss://` upgrade'leri şeffaf biçimde köprülenir (normal HTTP için hop-by-hop olarak `Upgrade`/`Connection` header'ları temizlendiğinden eskiden bu bağlantılar bozulurdu) — canlı, bağlantı başına frame kaydıyla birlikte; sıfırdan yazılmış RFC 6455 framing, harici bağımlılık yok. |
 | **AI asistanı (MCP)** | [Claude](#ai-asistanı-mcp)'un yakalanan trafiği okumasını, hedeflerinize istek gönderip tarama yapmasını ve bulgu raporlamasını sağlar; gizli bilgiler maskelenir, her adım görünür. |
-| **Tarayıcı kurulumu** | [Open browser](#tek-tıkla-tarayıcı), CA kurmadan HTTPS'in çalıştığı, önceden ayarlanmış izole bir Chrome/Edge/Brave profili açar; [tarayıcı eklentisi](#tarayıcı-eklentisi) kendi tarayıcınızı Kanca'ya yönlendirir; proxy'nin kendisinin sunduğu (asla dışarı iletilmeyen ya da kaydedilmeyen) `http://kanca/` sayfası root CA'yı indirmenizi sağlar. |
+| **Tarayıcı kurulumu** | [Open browser](#tek-tıkla-tarayıcı), CA kurmadan HTTPS'in çalıştığı, önceden ayarlanmış izole bir Chrome/Edge/Brave profili açar; [tarayıcı eklentisi](#tarayıcı-eklentisi) kendi tarayıcınızı Kanca'ya yönlendirir; proxy'nin kendisinin sunduğu (asla dışarı iletilmeyen ya da kaydedilmeyen) `http://kanca/` sayfası root CA'yı indirmenizi sağlar; aynı Wi-Fi'deki [telefon ve tabletler](#telefonlar-ve-tabletler) de, kurulum sayfalarına giden bir QR koduyla Kanca'ya yönlendirilebilir. |
 
 ## Mimari
 
@@ -292,6 +319,7 @@ kanca/                      çekirdek modül — saf Go standart kütüphanesi, 
 │   ├── mcp/                AI asistanları için MCP sunucusu (+ stdio köprüsü)
 │   ├── diff/               satır bazlı metin diff'i (repeater yanıt karşılaştırması)
 │   ├── jwt/                JWT çözme/doğrulama/imzalama (HS256/384/512 ve none)
+│   ├── qr/                 telefon kurulum sayfası için QR kod üretici
 │   ├── har/                HAR 1.2 dışa/içe aktarım
 │   ├── project/            bir oturumu kaydet/yükle (flow'lar, kurallar, bulgular, kapsam)
 │   └── wordlist/           Intruder payload listeleri (yerleşikler + kaydettikleriniz)
@@ -330,7 +358,7 @@ Bayraklar (flags):
 
 | Bayrak | Varsayılan | Anlamı |
 | --- | --- | --- |
-| `-addr` | `127.0.0.1:8080` | proxy dinleme adresi |
+| `-addr` | `127.0.0.1:8080` | proxy dinleme adresi; `0.0.0.0:8080` ağdaki [telefon ve tabletlerin](#telefonlar-ve-tabletler) bağlanmasını sağlar |
 | `-cadir` | `~/.kanca` | root CA'nın saklandığı yer |
 | `-export-ca PATH` | — | root sertifikayı `PATH`'e yazıp çıkar |
 | `-insecure-upstream` | `true` | upstream sunucu sertifikalarının doğrulamasını atla |
@@ -387,8 +415,8 @@ Son eklenenler: istek karşılaştırıcı, JWT çalışma tezgâhı, bulgu triy
 geçmiş notları ve filtre preset'leri, CSRF PoC üretimi, Intruder
 duraklat/devam/gecikme/extract, `§…§` Intruder pozisyonları, site
 taramalarında DELETE opt-in ve insertion-point anahtarları, zengin
-HAR dışa aktarımları, ActiveScan++ kontrolleri, pasif DOM-XSS tespiti, SSRF aktif tarama kontrolleri ve
-Intruder için wordlist yöneticisi.
+HAR dışa aktarımları, ActiveScan++ kontrolleri, pasif DOM-XSS tespiti, SSRF aktif tarama kontrolleri,
+Intruder için wordlist yöneticisi ve telefon/tablet kurulumu.
 
 Olası gelecek çalışmalar: kimlik doğrulama/oturum yönetimi yardımcıları
 (giriş makroları, çok kullanıcılı bağlamlar), spider/AJAX taraması, stored-XSS korelasyonu ile bant dışı (OAST)

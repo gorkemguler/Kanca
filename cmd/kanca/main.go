@@ -11,6 +11,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -91,6 +92,19 @@ func main() {
 	fmt.Printf("Kanca proxy listening on http://%s\n", p.Addr())
 	fmt.Printf("Root CA: %s (import into your browser/OS to intercept HTTPS)\n", filepath.Join(*caDir, "ca-cert.pem"))
 	fmt.Println("Set this as your HTTP/HTTPS proxy. Ctrl-C to stop.")
+	if proxy.IsWildcard(p.Addr()) {
+		// Listening on every interface: say where phones and other devices
+		// on the network should point their proxy.
+		_, port, _ := net.SplitHostPort(p.Addr())
+		ips := proxy.LANAddrs()
+		if len(ips) == 0 {
+			fmt.Println("Listening on every interface, but this machine has no private network address for phones to use.")
+		}
+		for _, ip := range ips {
+			fmt.Printf("Phones and tablets: set the Wi-Fi proxy to %s, then open http://kanca/ to install the CA.\n", net.JoinHostPort(ip, port))
+		}
+		fmt.Println("Anyone on this network can use the proxy while it listens here; use networks you trust.")
+	}
 	if *browser {
 		b, err := launcher.Open(ca, p.Addr(), filepath.Join(*caDir, "browser-profile"))
 		if err != nil {

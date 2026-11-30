@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, copyText, on, TrustStatus } from "../lib/api";
+import { api, copyText, MobileSetup, on, ProxyStatus, TrustStatus } from "../lib/api";
 
 export default function SettingsView() {
   const [ca, setCa] = useState("");
@@ -57,6 +57,32 @@ export default function SettingsView() {
 
   // The trust banner can install the certificate too; stay in step with it.
   useEffect(() => on("trust:status", (t: TrustStatus) => setTrust(t)), []);
+
+  const [mobile, setMobile] = useState<MobileSetup | null>(null);
+  const [mobileBusy, setMobileBusy] = useState(false);
+  const [mobileErr, setMobileErr] = useState("");
+  const loadMobile = () => api.getMobileSetup().then(setMobile).catch(() => setMobile(null));
+
+  // The proxy can be started, stopped or moved from the top bar too.
+  useEffect(() => {
+    loadMobile();
+    return on("proxy:status", (_: ProxyStatus) => loadMobile());
+  }, []);
+
+  const setMobileAccess = async (allow: boolean) => {
+    setMobileErr("");
+    setMobileBusy(true);
+    try {
+      await api.setMobileAccess(allow);
+    } catch (e: any) {
+      setMobileErr(String(e?.message ?? e));
+    } finally {
+      setMobileBusy(false);
+      loadMobile();
+    }
+  };
+  const mobileAddrs = mobile?.addrs ?? [];
+  const [mobileHost, mobilePort] = (mobileAddrs[0] ?? ":").split(":");
 
   useEffect(() => {
     api.getTrustStatus().then(setTrust).catch(() => setTrust(null));
@@ -121,6 +147,77 @@ export default function SettingsView() {
                 through the proxy and trust the certificate.
               </li>
             </ol>
+          )}
+        </div>
+        <div className="setup-card">
+          <b>Phone or tablet</b>
+          <p className="dim">
+            Route a phone on the same Wi-Fi through Kanca by setting its proxy to
+            this computer.
+          </p>
+          <label className="ai-option">
+            <input
+              type="checkbox"
+              checked={!!mobile?.allowed}
+              disabled={mobileBusy || !mobile}
+              onChange={(e) => setMobileAccess(e.target.checked)}
+            />
+            <span>
+              Allow devices on my network{" "}
+              <span className="dim">
+                — Kanca then listens on every network interface, so anyone on this
+                network can use it as a proxy. Use it on networks you trust.
+              </span>
+            </span>
+          </label>
+          {mobileErr && <p className="err-text">{mobileErr}</p>}
+          {mobile?.allowed && !mobile.running && (
+            <p className="dim">Start the proxy in the top bar to accept connections.</p>
+          )}
+          {mobile?.allowed && mobile.running && mobileAddrs.length === 0 && (
+            <p className="err-text">
+              This computer has no private network address. Connect it to the same
+              Wi-Fi as the phone.
+            </p>
+          )}
+          {mobile?.allowed && mobile.running && mobileAddrs.length > 0 && (
+            <>
+              <div className="row" style={{ gap: 12, alignItems: "center" }}>
+                {mobile.qr && (
+                  <img
+                    src={"data:image/svg+xml;utf8," + encodeURIComponent(mobile.qr)}
+                    width={132}
+                    height={132}
+                    alt={"QR code for " + mobile.url}
+                    title={"Scan to open " + mobile.url + " on the phone"}
+                  />
+                )}
+                <div className="col" style={{ gap: 4 }}>
+                  <span className="dim">Proxy for the phone:</span>
+                  {mobileAddrs.map((a) => (
+                    <span key={a} className="mono">
+                      {a}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <ol className="steps">
+                <li>
+                  On the phone, join the same Wi-Fi and set its proxy to{" "}
+                  <b>Manual</b>: server <span className="mono">{mobileHost}</span>, port{" "}
+                  <span className="mono">{mobilePort}</span>.
+                </li>
+                <li>
+                  Open <span className="mono">http://kanca/</span> on the phone (or scan
+                  the code) and install the certificate; the page has the iPhone and
+                  Android steps.
+                </li>
+                <li className="dim">
+                  Apps that pin their certificates, and most Android apps, won't show
+                  their HTTPS traffic; browsers will.
+                </li>
+              </ol>
+            </>
           )}
         </div>
       </div>

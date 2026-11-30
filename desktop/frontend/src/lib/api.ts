@@ -198,6 +198,17 @@ export interface Finding {
   status?: FindingStatus;
 }
 
+export interface MobileSetup {
+  /** the proxy listens on every interface, so phones on the network can use it. */
+  allowed: boolean;
+  running: boolean;
+  /** host:port values for the phone's proxy setting, most likely first. */
+  addrs: string[] | null;
+  /** opens Kanca's setup page from the phone; qr is an SVG QR code of it. */
+  url?: string;
+  qr?: string;
+}
+
 export interface Wordlist {
   name: string;
   count: number;
@@ -324,6 +335,8 @@ interface WailsBackend {
   ClearFindings(): Promise<void>;
   ActiveScan(flowId: number, aggressive: boolean, plus: boolean): Promise<void>;
   StopActiveScan(flowId: number): Promise<void>;
+  GetMobileSetup(): Promise<MobileSetup>;
+  SetMobileAccess(allow: boolean): Promise<ProxyStatus>;
   ListWordlists(): Promise<Wordlist[]>;
   GetWordlist(name: string): Promise<string[]>;
   SaveWordlist(name: string, lines: string[]): Promise<Wordlist[]>;
@@ -427,6 +440,8 @@ export const api = {
   activeScan: (flowId: number, aggressive: boolean, plus: boolean) =>
     backend().ActiveScan(flowId, aggressive, plus),
   stopActiveScan: (flowId: number) => backend().StopActiveScan(flowId),
+  getMobileSetup: () => backend().GetMobileSetup(),
+  setMobileAccess: (allow: boolean) => backend().SetMobileAccess(allow),
   listWordlists: () => backend().ListWordlists(),
   getWordlist: (name: string) => backend().GetWordlist(name),
   saveWordlist: (name: string, lines: string[]) =>
