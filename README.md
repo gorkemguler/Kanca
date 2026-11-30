@@ -274,6 +274,7 @@ the [CLI](#quick-start--headless-cli) and prints the commands to connect.
 | **Targets** | Set in the **Scanner** tab: the hosts you may test (exact, parent-domain or `*.` wildcard; pasting a URL works). Active scans, site scans and the AI assistant refuse anything else, while every site is still recorded unless you choose *Only record traffic to targets*. |
 | **Readable bodies** | Browsers ask for `br` and `zstd`, which Kanca can't decode, so it asks servers only for `gzip` and `deflate` and decodes those for display, search, Intruder grep and scanning. |
 | **Site map** | Captured traffic arranged as a per-host tree of URL paths, so you can see a target's structure rather than a flat log. |
+| **Spider** | **Crawl targets** in the Scanner tab (or **Crawl** on a host in the Site Map) follows the links on your targets to find pages you haven't visited, starting from each site's root and the pages you captured, with your cookies so pages behind a login are reached. It only sends GET requests: links, frames, GET forms with their default values and `/sitemap.xml`; it never submits POST forms, skips logout links and static files, and never leaves your targets. Pages it fetches go to Proxy History (tagged **Spider**) and the site map, ready for a site scan. At most 200 requests per crawl, and three URLs that differ only in their parameter values. It doesn't run JavaScript, so links a page builds in the browser stay unseen. |
 | **Match & replace** | Regex substitutions applied on the wire — rewrite the request line, a header, or the body of outbound requests and inbound responses (Content-Length is kept correct). |
 | **Body search** | Filter the history across request/response bodies, not just method/host/path. |
 | **Passive scanner** | Flags security issues from observed traffic (missing CSP/HSTS/X-Content-Type-Options, insecure cookies, permissive CORS, version disclosure, and DOM-XSS source→sink pairs in served JavaScript) without sending any extra requests. |
@@ -304,6 +305,7 @@ kanca/                      core module — pure Go standard library, no deps
 │   ├── activescan/         non-destructive active probes (opt-in, scope-gated),
 │   │                       incl. the ActiveScan++ port
 │   ├── sitemap/            per-host URL path tree built from captured flows
+│   ├── spider/             GET-only crawler that stays on your targets
 │   ├── scope/              target-scope host matching
 │   ├── mcp/                MCP server for AI assistants (+ stdio bridge)
 │   ├── diff/               line-oriented text diff (repeater response compare)
@@ -402,10 +404,10 @@ history annotations and filter presets, CSRF PoC generation, Intruder
 pause/resume/delay/extract, `§…§` Intruder positions, DELETE opt-in and
 insertion-point toggles for site scans, richer HAR exports, the
 ActiveScan++ checks, passive DOM-XSS detection, SSRF active-scan checks, a
-wordlist manager for Intruder, and phone and tablet setup.
+wordlist manager for Intruder, phone and tablet setup, and a spider.
 
 Possible future work: authentication/session handling helpers (login macros,
-multi-user contexts), spidering/AJAX crawling,
+multi-user contexts), crawling pages that build their links in JavaScript,
 stored-XSS correlation, and out-of-band (OAST) interaction detection.
 
 ## License

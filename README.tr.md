@@ -285,6 +285,7 @@ Arayüz olmadan, `kanca -scope shop.example -mcp` aynı uç noktayı
 | **Hedefler (Targets)** | **Scanner** sekmesinde belirlenir: test etmeye izinli olduğunuz host'lar (tam eşleşme, üst alan adı veya `*.` joker karakter; adres yapıştırmak da olur). Aktif tarama, site taraması ve AI asistanı bunların dışına dokunmaz; *Only record traffic to targets* seçilmedikçe her site yine kaydedilir. |
 | **Okunabilir gövdeler** | Tarayıcılar Kanca'nın çözemediği `br` ve `zstd` sıkıştırmalarını ister; Kanca sunuculardan yalnızca `gzip` ve `deflate` ister ve bunları görüntüleme, arama, Intruder grep ve tarama için çözer. |
 | **Site haritası** | Yakalanan trafik, düz bir günlük yerine host bazlı bir URL yolu ağacı olarak sunulur; böylece hedefin yapısını görebilirsiniz. |
+| **Spider** | Scanner sekmesindeki **Crawl targets** (ya da Site Map'te bir sitenin yanındaki **Crawl**), hedeflerinizdeki linkleri izleyerek ziyaret etmediğiniz sayfaları bulur. Her sitenin kökünden ve yakaladığınız sayfalardan başlar; giriş gerektiren sayfalara ulaşmak için çerezlerinizi gönderir. Yalnızca GET isteği gönderir: linkler, frame'ler, varsayılan değerleriyle GET formları ve `/sitemap.xml`. POST formlarını asla göndermez, logout linklerini ve statik dosyaları atlar, hedeflerinizin dışına çıkmaz. Getirdiği sayfalar Proxy History'ye (**Spider** etiketiyle) ve site haritasına düşer, site taramasına hazır olur. Bir taramada en fazla 200 istek ve yalnızca parametre değerleri farklı en fazla üç URL. JavaScript çalıştırmaz; tarayıcıda oluşturulan linkler görünmez. |
 | **Match & replace** | Hattın üzerinde uygulanan regex değişimleri — giden isteklerin ve gelen yanıtların istek satırını, bir header'ı veya gövdesini yeniden yazın (Content-Length doğru tutulur). |
 | **Gövde arama** | Sadece method/host/path değil, istek/yanıt gövdelerinde de geçmişi filtreleyin. |
 | **Pasif tarayıcı** | Gözlemlenen trafikten güvenlik sorunlarını işaretler (eksik CSP/HSTS/X-Content-Type-Options, güvensiz cookie'ler, gevşek CORS, sürüm ifşası) — ek bir istek göndermeden. |
@@ -315,6 +316,7 @@ kanca/                      çekirdek modül — saf Go standart kütüphanesi, 
 │   ├── activescan/         yıkıcı olmayan aktif problar ve site taraması (hedeflerle sınırlı),
 │   │                       ActiveScan++ uyarlaması dahil
 │   ├── sitemap/            yakalanan flow'lardan oluşturulan host bazlı URL yolu ağacı
+│   ├── spider/             hedeflerin dışına çıkmayan, yalnızca GET gönderen tarayıcı (crawler)
 │   ├── scope/              hedef host eşleştirme
 │   ├── mcp/                AI asistanları için MCP sunucusu (+ stdio köprüsü)
 │   ├── diff/               satır bazlı metin diff'i (repeater yanıt karşılaştırması)
@@ -416,10 +418,10 @@ geçmiş notları ve filtre preset'leri, CSRF PoC üretimi, Intruder
 duraklat/devam/gecikme/extract, `§…§` Intruder pozisyonları, site
 taramalarında DELETE opt-in ve insertion-point anahtarları, zengin
 HAR dışa aktarımları, ActiveScan++ kontrolleri, pasif DOM-XSS tespiti, SSRF aktif tarama kontrolleri,
-Intruder için wordlist yöneticisi ve telefon/tablet kurulumu.
+Intruder için wordlist yöneticisi, telefon/tablet kurulumu ve spider.
 
 Olası gelecek çalışmalar: kimlik doğrulama/oturum yönetimi yardımcıları
-(giriş makroları, çok kullanıcılı bağlamlar), spider/AJAX taraması, stored-XSS korelasyonu ile bant dışı (OAST)
+(giriş makroları, çok kullanıcılı bağlamlar), linklerini JavaScript ile oluşturan sayfaları tarama, stored-XSS korelasyonu ile bant dışı (OAST)
 etkileşim tespiti.
 
 ## Lisans

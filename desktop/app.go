@@ -60,6 +60,11 @@ type App struct {
 	// explicit stop apart from a clean finish.
 	siteScanStopped bool
 
+	spiderMu      sync.Mutex
+	spiderCancel  context.CancelFunc
+	spiderLast    *SpiderProgress
+	spiderStopped bool
+
 	// activeScanMu guards one cancellable single-flow scan per flow ID.
 	activeScanMu     sync.Mutex
 	activeScanCancel map[int64]*activeScanHandle

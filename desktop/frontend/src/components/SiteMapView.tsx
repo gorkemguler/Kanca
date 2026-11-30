@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, on, SiteMapNode } from "../lib/api";
 import { ScanPlanPanel, ScanStatusBar, useSiteScan } from "./SiteScan";
+import { CrawlStatusBar, startCrawl, useSpider } from "./Crawl";
 import { useCoalescedRefresh } from "../lib/coalesce";
 
 function statusClass(code?: number): string {
@@ -16,10 +17,12 @@ function TreeNode({
   node,
   depth,
   onScan,
+  onCrawl,
 }: {
   node: SiteMapNode;
   depth: number;
   onScan?: (host: string) => void;
+  onCrawl?: (host: string) => void;
 }) {
   const kids = node.children ?? [];
   const [open, setOpen] = useState(depth < 1);
@@ -66,6 +69,18 @@ function TreeNode({
             Scan site
           </button>
         )}
+        {onCrawl && (
+          <button
+            className="scan-site"
+            title="Follow this site's links (GET only, never leaving it) to find pages you haven't visited"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCrawl(node.name);
+            }}
+          >
+            Crawl
+          </button>
+        )}
       </div>
       {open &&
         kids.map((c, i) => <TreeNode key={i} node={c} depth={depth + 1} />)}
@@ -81,6 +96,8 @@ export default function SiteMapView({ onOpenFindings }: Props) {
   const [roots, setRoots] = useState<SiteMapNode[]>([]);
   const [scanHost, setScanHost] = useState<string | null>(null);
   const { progress } = useSiteScan();
+  const { progress: crawling } = useSpider();
+  const [crawlErr, setCrawlErr] = useState("");
 
   const refresh = useCoalescedRefresh(async () => setRoots(await api.getSiteMap()));
 
@@ -102,6 +119,8 @@ export default function SiteMapView({ onOpenFindings }: Props) {
         <span className="grow" />
         <button onClick={refresh}>Refresh</button>
       </div>
+      {crawlErr && <p className="err-text" style={{ padding: "0 12px" }}>{crawlErr}</p>}
+      <CrawlStatusBar />
       <ScanStatusBar onOpenFindings={onOpenFindings} />
       {scanHost && <ScanPlanPanel host={scanHost} onClose={() => setScanHost(null)} />}
       <div className="pane">
@@ -111,7 +130,13 @@ export default function SiteMapView({ onOpenFindings }: Props) {
           </div>
         ) : (
           roots.map((r, i) => (
-            <TreeNode key={i} node={r} depth={0} onScan={progress ? undefined : setScanHost} />
+            <TreeNode
+              key={i}
+              node={r}
+              depth={0}
+              onScan={progress ? undefined : setScanHost}
+              onCrawl={crawling ? undefined : async (h) => setCrawlErr(await startCrawl(h))}
+            />
           ))
         )}
       </div>

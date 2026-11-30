@@ -19,6 +19,12 @@ function highlightColor(h?: string): string | undefined {
   return h && (HIGHLIGHTS as string[]).includes(h) ? h : undefined;
 }
 
+// Flows Kanca's own tools sent carry one of these highlights instead of a colour.
+const TOOL_TAGS: Record<string, { label: string; title: string }> = {
+  ai: { label: "AI", title: "Sent by an AI assistant" },
+  spider: { label: "Spider", title: "Found by the spider" },
+};
+
 interface FilterPreset {
   name: string;
   filter: string;
@@ -160,7 +166,7 @@ export default function HistoryView({
       setSelected(f);
       const row = rows.find((r) => r.id === id);
       setComment(row?.comment ?? "");
-      setHighlight(row?.highlight && row.highlight !== "ai" ? row.highlight : "");
+      setHighlight(row?.highlight && !TOOL_TAGS[row.highlight] ? row.highlight : "");
     } catch {
       setSelected(null);
     }
@@ -401,9 +407,9 @@ export default function HistoryView({
                   <td className="dim">{r.id}</td>
                   <td className="method">
                     {r.method}
-                    {r.highlight === "ai" ? (
-                      <span className="ai-tag" title={r.comment || "Sent by an AI assistant"}>
-                        AI
+                    {TOOL_TAGS[r.highlight ?? ""] ? (
+                      <span className="ai-tag" title={r.comment || TOOL_TAGS[r.highlight!].title}>
+                        {TOOL_TAGS[r.highlight!].label}
                       </span>
                     ) : (
                       highlightColor(r.highlight) && (
@@ -421,7 +427,7 @@ export default function HistoryView({
                         />
                       )
                     )}
-                    {r.comment && r.highlight !== "ai" && (
+                    {r.comment && !TOOL_TAGS[r.highlight ?? ""] && (
                       <span className="dim" title={r.comment}>
                         {" *"}
                       </span>

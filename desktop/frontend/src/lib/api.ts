@@ -198,6 +198,25 @@ export interface Finding {
   status?: FindingStatus;
 }
 
+export interface SpiderProgress {
+  host: string;
+  fetched: number;
+  queued: number;
+  max: number;
+  current: string;
+}
+
+export interface SpiderDone {
+  host: string;
+  fetched: number;
+  pages: number;
+  errors: number;
+  stopped: boolean;
+  /** the request cap ran out with pages still to visit. */
+  capped: boolean;
+  max: number;
+}
+
 export interface MobileSetup {
   /** the proxy listens on every interface, so phones on the network can use it. */
   allowed: boolean;
@@ -335,6 +354,9 @@ interface WailsBackend {
   ClearFindings(): Promise<void>;
   ActiveScan(flowId: number, aggressive: boolean, plus: boolean): Promise<void>;
   StopActiveScan(flowId: number): Promise<void>;
+  StartSpider(host: string): Promise<void>;
+  StopSpider(): Promise<void>;
+  SpiderStatus(): Promise<SpiderProgress | null>;
   GetMobileSetup(): Promise<MobileSetup>;
   SetMobileAccess(allow: boolean): Promise<ProxyStatus>;
   ListWordlists(): Promise<Wordlist[]>;
@@ -440,6 +462,9 @@ export const api = {
   activeScan: (flowId: number, aggressive: boolean, plus: boolean) =>
     backend().ActiveScan(flowId, aggressive, plus),
   stopActiveScan: (flowId: number) => backend().StopActiveScan(flowId),
+  startSpider: (host: string) => backend().StartSpider(host),
+  stopSpider: () => backend().StopSpider(),
+  spiderStatus: () => backend().SpiderStatus(),
   getMobileSetup: () => backend().GetMobileSetup(),
   setMobileAccess: (allow: boolean) => backend().SetMobileAccess(allow),
   listWordlists: () => backend().ListWordlists(),

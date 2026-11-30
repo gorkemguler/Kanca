@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, hostOf, matchesTarget, on, Finding, FindingStatus, ScopeConfig, Severity } from "../lib/api";
 import { ScanPlanPanel, ScanStatusBar, useSiteScan } from "./SiteScan";
+import { CrawlStatusBar, startCrawl, useSpider } from "./Crawl";
 
 const SEV_ORDER: Record<Severity, number> = {
   high: 0,
@@ -40,6 +41,8 @@ export default function ScannerView({ onOpenFlow }: Props) {
   const [statusFilter, setStatusFilter] = useState<string>("open");
   const [statusErr, setStatusErr] = useState("");
   const { progress } = useSiteScan();
+  const { progress: crawling } = useSpider();
+  const [crawlErr, setCrawlErr] = useState("");
   const targets = scope.hosts ?? [];
 
   const refresh = async () => {
@@ -144,7 +147,15 @@ export default function ScannerView({ onOpenFlow }: Props) {
           >
             Scan targets
           </button>
+          <button
+            disabled={targets.length === 0 || !!crawling}
+            title="Follow the links on your targets (GET only, never leaving them) to find pages you haven't visited; they're recorded and become scannable"
+            onClick={async () => setCrawlErr(await startCrawl(""))}
+          >
+            Crawl targets
+          </button>
         </div>
+        {crawlErr && <p className="err-text">{crawlErr}</p>}
         <label className="row dim">
           <input
             type="checkbox"
@@ -155,6 +166,7 @@ export default function ScannerView({ onOpenFlow }: Props) {
         </label>
       </div>
 
+      <CrawlStatusBar />
       <ScanStatusBar />
       {planOpen && <ScanPlanPanel host="" onClose={() => setPlanOpen(false)} />}
 
