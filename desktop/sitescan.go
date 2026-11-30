@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/gorkemguler/kanca/internal/activescan"
@@ -55,6 +56,10 @@ type SiteScanOptions struct {
 	SkipQuery bool `json:"skipQuery"`
 	SkipBody  bool `json:"skipBody"`
 	SkipJSON  bool `json:"skipJson"`
+	// StoredXSS, after the probes, puts a marker in every scanned parameter
+	// and reloads the captured pages to find where input is stored and shown.
+	// The markers stay in the application.
+	StoredXSS bool `json:"storedXss"`
 }
 
 // PlanSiteScan counts the captured requests a scan would probe: on host
@@ -165,6 +170,27 @@ func (a *App) ScanSite(host string, opts SiteScanOptions) error {
 				Host: host, Done: scanned, Total: len(flows), Current: f.Method + " " + f.Path, Found: found,
 			})
 		}
+		if opts.StoredXSS && ctx.Err() == nil {
+			stored := activescan.StoredXSS(ctx, activescan.StoredConfig{
+				Inject: flows, Check: storedCheckPages(a.store.Snapshot(), include),
+				InsecureUpstream: true,
+				SkipQuery:        opts.SkipQuery, SkipBody: opts.SkipBody, SkipJSON: opts.SkipJSON,
+				OnProgress: func(p activescan.StoredProgress) {
+					step := "Stored XSS: planting markers"
+					if p.Phase == "check" {
+						step = "Stored XSS: looking for them"
+					}
+					a.setSiteScanProgress(&SiteScanProgress{
+						Host: host, Done: p.Done, Total: p.Total, Current: step + " · " + p.Current, Found: found,
+					})
+				},
+			})
+			for _, fnd := range stored {
+				if a.scanner.Add(fnd) {
+					found++
+				}
+			}
+		}
 		a.siteScanMu.Lock()
 		stopped := a.siteScanStopped || ctx.Err() != nil
 		a.siteScanMu.Unlock()
@@ -206,4 +232,22 @@ func (a *App) emit(event string, data any) {
 	if a.ctx != nil {
 		wruntime.EventsEmit(a.ctx, event, data)
 	}
+}
+
+// storedCheckPages are the pages a stored-XSS check reloads: the HTML pages
+// captured with GET on the scanned hosts, the spider's included.
+func storedCheckPages(flows []*proxy.Flow, include func(authority string) bool) []*proxy.Flow {
+	var out []*proxy.Flow
+	seen := map[string]bool{}
+	for _, f := range flows {
+		if f.Error != "" || f.StatusCode != http.StatusOK || !strings.EqualFold(f.Method, http.MethodGet) || !include(f.Host) || seen[f.URL] {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(f.Response.Headers.Get("Content-Type")), "html") {
+			continue
+		}
+		seen[f.URL] = true
+		out = append(out, f)
+	}
+	return out
 }

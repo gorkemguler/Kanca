@@ -164,6 +164,8 @@ export interface SiteScanOptions {
   skipQuery: boolean;
   skipBody: boolean;
   skipJson: boolean;
+  /** afterwards, plant markers and reload captured pages to find stored XSS. */
+  storedXss: boolean;
 }
 
 export type RulePhase = "request" | "response";

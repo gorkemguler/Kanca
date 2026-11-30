@@ -36,6 +36,7 @@ export function ScanPlanPanel({ host, onClose }: PanelProps) {
   const [includeDelete, setIncludeDelete] = useState(false);
   const [aggressive, setAggressive] = useState(false);
   const [plus, setPlus] = useState(false);
+  const [storedXss, setStoredXss] = useState(false);
   const [skipQuery, setSkipQuery] = useState(false);
   const [skipBody, setSkipBody] = useState(false);
   const [skipJson, setSkipJson] = useState(false);
@@ -45,6 +46,7 @@ export function ScanPlanPanel({ host, onClose }: PanelProps) {
     includeDelete,
     aggressive,
     plus,
+    storedXss,
     skipQuery,
     skipBody,
     skipJson,
@@ -194,6 +196,24 @@ export function ScanPlanPanel({ host, onClose }: PanelProps) {
               <span className="dim">
                 — boolean/time-based SQL injection, command injection and SSRF, which make
                 the server do real work (e.g. deliberate delays).
+              </span>
+            </span>
+          </label>
+          <label className="ai-option">
+            <input
+              type="checkbox"
+              checked={storedXss}
+              onChange={(e) => setStoredXss(e.target.checked)}
+            />
+            <span>
+              Look for stored XSS{" "}
+              <span className="dim">
+                — afterwards, puts a harmless marker in every scanned parameter and
+                reloads the pages you captured to see where it shows up. The markers
+                stay in the application (a posted comment keeps them).
+                {plan.unsafe > 0 && !includeUnsafe && (
+                  <> Most stored input comes from forms: also scan the form submissions above.</>
+                )}
               </span>
             </span>
           </label>
