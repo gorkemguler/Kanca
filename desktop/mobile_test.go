@@ -7,6 +7,7 @@ import (
 
 	"github.com/gorkemguler/kanca/internal/cert"
 	"github.com/gorkemguler/kanca/internal/history"
+	"github.com/gorkemguler/kanca/internal/proxy"
 	"github.com/gorkemguler/kanca/internal/rules"
 	"github.com/gorkemguler/kanca/internal/scanner"
 )
@@ -54,8 +55,11 @@ func TestMobileAccessRestartsRunningProxyOnSamePort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !st.Running || st.Addr != "0.0.0.0:"+port {
-		t.Fatalf("status = %+v, want running on 0.0.0.0:%s", st, port)
+	// On a dual-stack machine Go answers 0.0.0.0 with a [::] socket, so check
+	// for any wildcard address on the same port.
+	_, gotPort, _ := net.SplitHostPort(st.Addr)
+	if !st.Running || !proxy.IsWildcard(st.Addr) || gotPort != port {
+		t.Fatalf("status = %+v, want running on every interface, port %s", st, port)
 	}
 	ms := a.GetMobileSetup()
 	if !ms.Allowed || !ms.Running {
