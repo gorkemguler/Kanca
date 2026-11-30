@@ -254,7 +254,7 @@ Arayüz olmadan, `kanca -scope shop.example -mcp` aynı uç noktayı
 | **Repeater** | Herhangi bir isteği alın, özgürce değiştirin ve istediğiniz kadar tekrar gönderin — her sekme kendi gönderim geçmişini tutar ve satır bazlı diff, bir yanıtı bir önceki gönderimle karşılaştırır. |
 | **Karşılaştırıcı (Comparer)** | Herhangi iki metni yan yana karşılaştırın: iki yanıt, iki istek veya yapıştırılan payload'lar — iki taraf da geçmişteki bir akıştan tek tıkla yüklenebilir. |
 | **JWT çalışma tezgâhı** | Bir token'ı çözün, payload'unu düzenleyin, yeniden imzalayın (HS256/384/512) ya da `none`'a indirgeyin ve bir secret'a karşı doğrulayın. |
-| **Intruder / fuzzer** | Dört saldırı tipiyle (sniper, battering ram, pitchfork, cluster bomb) otomatik payload enjeksiyonu, eşzamanlılık ve istek-arası gecikme kontrolü, duraklat/devam ettirme, grep-eşleşme vurgulama ve grep-extract ile değer hasadı. Pozisyonlar eşleşen `§` işaretleriyle belirtilir, ör. `/user/§1§` (`FUZZ` anahtar kelimesi isteğe bağlı eski kısayol olarak hâlâ kabul edilir); payload setleri bir listeden veya üretilen sayısal bir aralıktan gelir; her set için işlemciler (URL/base64 encode, büyük/küçük harf, MD5/SHA-1/SHA-256) uygulanabilir. Kombinasyon uzayı güvenlik sınırıyla kesilir. |
+| **Intruder / fuzzer** | Dört saldırı tipiyle (sniper, battering ram, pitchfork, cluster bomb) otomatik payload enjeksiyonu, eşzamanlılık ve istek-arası gecikme kontrolü, duraklat/devam ettirme, grep-eşleşme vurgulama ve grep-extract ile değer hasadı. Pozisyonlar eşleşen `§` işaretleriyle belirtilir, ör. `/user/§1§` (`FUZZ` anahtar kelimesi isteğe bağlı eski kısayol olarak hâlâ kabul edilir); payload setleri bir listeden, kayıtlı ya da yerleşik bir **wordlist**'ten (payload editöründen yükleyip kaydedip silebilirsiniz; sizinkiler `~/.kanca/wordlists.json`'da durur) veya üretilen sayısal bir aralıktan gelir; her set için işlemciler (URL/base64 encode, büyük/küçük harf, MD5/SHA-1/SHA-256) uygulanabilir. Kombinasyon uzayı güvenlik sınırıyla kesilir. |
 | **Hedefler (Targets)** | **Scanner** sekmesinde belirlenir: test etmeye izinli olduğunuz host'lar (tam eşleşme, üst alan adı veya `*.` joker karakter; adres yapıştırmak da olur). Aktif tarama, site taraması ve AI asistanı bunların dışına dokunmaz; *Only record traffic to targets* seçilmedikçe her site yine kaydedilir. |
 | **Okunabilir gövdeler** | Tarayıcılar Kanca'nın çözemediği `br` ve `zstd` sıkıştırmalarını ister; Kanca sunuculardan yalnızca `gzip` ve `deflate` ister ve bunları görüntüleme, arama, Intruder grep ve tarama için çözer. |
 | **Site haritası** | Yakalanan trafik, düz bir günlük yerine host bazlı bir URL yolu ağacı olarak sunulur; böylece hedefin yapısını görebilirsiniz. |
@@ -293,7 +293,8 @@ kanca/                      çekirdek modül — saf Go standart kütüphanesi, 
 │   ├── diff/               satır bazlı metin diff'i (repeater yanıt karşılaştırması)
 │   ├── jwt/                JWT çözme/doğrulama/imzalama (HS256/384/512 ve none)
 │   ├── har/                HAR 1.2 dışa/içe aktarım
-│   └── project/            bir oturumu kaydet/yükle (flow'lar, kurallar, bulgular, kapsam)
+│   ├── project/            bir oturumu kaydet/yükle (flow'lar, kurallar, bulgular, kapsam)
+│   └── wordlist/           Intruder payload listeleri (yerleşikler + kaydettikleriniz)
 ├── cmd/kanca/              GUI gerektirmeyen headless CLI çalıştırıcı
 └── desktop/                ayrı bir modül — Wails v2 desktop uygulaması
     ├── app.go              Go ↔ frontend bağlantıları
@@ -386,11 +387,11 @@ Son eklenenler: istek karşılaştırıcı, JWT çalışma tezgâhı, bulgu triy
 geçmiş notları ve filtre preset'leri, CSRF PoC üretimi, Intruder
 duraklat/devam/gecikme/extract, `§…§` Intruder pozisyonları, site
 taramalarında DELETE opt-in ve insertion-point anahtarları, zengin
-HAR dışa aktarımları, ActiveScan++ kontrolleri, pasif DOM-XSS tespiti ve SSRF aktif tarama kontrolleri.
+HAR dışa aktarımları, ActiveScan++ kontrolleri, pasif DOM-XSS tespiti, SSRF aktif tarama kontrolleri ve
+Intruder için wordlist yöneticisi.
 
 Olası gelecek çalışmalar: kimlik doğrulama/oturum yönetimi yardımcıları
-(giriş makroları, çok kullanıcılı bağlamlar), yerleşik bir wordlist yöneticisi,
-spider/AJAX taraması, stored-XSS korelasyonu ile bant dışı (OAST)
+(giriş makroları, çok kullanıcılı bağlamlar), spider/AJAX taraması, stored-XSS korelasyonu ile bant dışı (OAST)
 etkileşim tespiti.
 
 ## Lisans

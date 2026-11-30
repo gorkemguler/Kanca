@@ -9,6 +9,7 @@ import {
   IntruderResult,
   PayloadSpec,
   Processor,
+  Wordlist,
 } from "../lib/api";
 
 interface Props {
@@ -87,6 +88,7 @@ export default function IntruderView({ seed, clearSeed }: Props) {
   const [paused, setPaused] = useState(false);
   const [results, setResults] = useState<IntruderResult[]>([]);
   const [error, setError] = useState("");
+  const [wordlists, setWordlists] = useState<Wordlist[]>([]);
   const bufRef = useRef<IntruderResult[]>([]);
   const templateRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -125,6 +127,10 @@ export default function IntruderView({ seed, clearSeed }: Props) {
     if (!activeMarker) return;
     setTemplate((t) => t.split(activeMarker).join(""));
   };
+
+  useEffect(() => {
+    api.listWordlists().then(setWordlists).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (seed) {
@@ -251,6 +257,42 @@ export default function IntruderView({ seed, clearSeed }: Props) {
         };
       })
     );
+
+  // Replace a set's lines with a saved or built-in wordlist.
+  const loadWordlist = async (i: number, name: string) => {
+    if (!name) return;
+    try {
+      const lines = await api.getWordlist(name);
+      patchSet(i, { mode: "list", list: lines.join("\n") });
+    } catch (e: any) {
+      setError("Load wordlist failed: " + (e?.message ?? e));
+    }
+  };
+
+  // Save a set's current lines as a named wordlist for later attacks.
+  const saveWordlist = async (i: number) => {
+    const lines = payloadSets[i].list.split("\n").filter((x) => x.length > 0);
+    if (lines.length === 0) {
+      setError("Nothing to save: the payload list is empty.");
+      return;
+    }
+    const name = prompt("Save these payloads as a wordlist named:");
+    if (!name?.trim()) return;
+    try {
+      setWordlists(await api.saveWordlist(name.trim(), lines));
+    } catch (e: any) {
+      setError("Save wordlist failed: " + (e?.message ?? e));
+    }
+  };
+
+  const deleteWordlist = async (name: string) => {
+    if (!confirm(`Delete the wordlist "${name}"?`)) return;
+    try {
+      setWordlists(await api.deleteWordlist(name));
+    } catch (e: any) {
+      setError("Delete wordlist failed: " + (e?.message ?? e));
+    }
+  };
 
   return (
     <div className="split-h">
@@ -414,13 +456,51 @@ export default function IntruderView({ seed, clearSeed }: Props) {
                 )}
               </div>
               {s.mode === "list" ? (
-                <textarea
-                  className="payloads"
-                  spellCheck={false}
-                  placeholder="one payload per line"
-                  value={s.list}
-                  onChange={(e) => patchSet(i, { list: e.target.value })}
-                />
+                <>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <select
+                      value=""
+                      title="Load a saved or built-in wordlist into this set (replaces its lines)"
+                      onChange={(e) => loadWordlist(i, e.target.value)}
+                    >
+                      <option value="">Load wordlist…</option>
+                      {wordlists.map((w) => (
+                        <option key={w.name} value={w.name}>
+                          {w.name} ({w.count}){w.builtIn ? " · built-in" : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      title="Save this set's payloads as a wordlist you can load in later attacks"
+                      onClick={() => saveWordlist(i)}
+                    >
+                      Save as wordlist
+                    </button>
+                    {wordlists.some((w) => !w.builtIn) && (
+                      <select
+                        value=""
+                        title="Delete one of your saved wordlists (built-ins can't be deleted)"
+                        onChange={(e) => e.target.value && deleteWordlist(e.target.value)}
+                      >
+                        <option value="">Delete saved…</option>
+                        {wordlists
+                          .filter((w) => !w.builtIn)
+                          .map((w) => (
+                            <option key={w.name} value={w.name}>
+                              {w.name}
+                            </option>
+                          ))}
+                      </select>
+                    )}
+                  </div>
+                  <textarea
+                    className="payloads"
+                    spellCheck={false}
+                    placeholder="one payload per line"
+                    value={s.list}
+                    onChange={(e) => patchSet(i, { list: e.target.value })}
+                  />
+                </>
               ) : (
                 <div className="row">
                   <label className="field" style={{ width: 70 }}>

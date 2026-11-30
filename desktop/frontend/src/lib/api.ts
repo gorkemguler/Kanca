@@ -198,6 +198,13 @@ export interface Finding {
   status?: FindingStatus;
 }
 
+export interface Wordlist {
+  name: string;
+  count: number;
+  /** built-ins ship with Kanca and can't be deleted. */
+  builtIn: boolean;
+}
+
 export type MCPLevel = "read" | "readwrite";
 
 export interface MCPActivity {
@@ -317,6 +324,10 @@ interface WailsBackend {
   ClearFindings(): Promise<void>;
   ActiveScan(flowId: number, aggressive: boolean, plus: boolean): Promise<void>;
   StopActiveScan(flowId: number): Promise<void>;
+  ListWordlists(): Promise<Wordlist[]>;
+  GetWordlist(name: string): Promise<string[]>;
+  SaveWordlist(name: string, lines: string[]): Promise<Wordlist[]>;
+  DeleteWordlist(name: string): Promise<Wordlist[]>;
   ExportHAR(): Promise<void>;
   SaveProject(): Promise<void>;
   LoadProject(): Promise<void>;
@@ -416,6 +427,11 @@ export const api = {
   activeScan: (flowId: number, aggressive: boolean, plus: boolean) =>
     backend().ActiveScan(flowId, aggressive, plus),
   stopActiveScan: (flowId: number) => backend().StopActiveScan(flowId),
+  listWordlists: () => backend().ListWordlists(),
+  getWordlist: (name: string) => backend().GetWordlist(name),
+  saveWordlist: (name: string, lines: string[]) =>
+    backend().SaveWordlist(name, lines),
+  deleteWordlist: (name: string) => backend().DeleteWordlist(name),
   exportHAR: () => backend().ExportHAR(),
   saveProject: () => backend().SaveProject(),
   loadProject: () => backend().LoadProject(),

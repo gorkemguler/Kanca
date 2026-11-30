@@ -23,6 +23,7 @@ import (
 	"github.com/gorkemguler/kanca/internal/scope"
 	"github.com/gorkemguler/kanca/internal/sitemap"
 	"github.com/gorkemguler/kanca/internal/trust"
+	"github.com/gorkemguler/kanca/internal/wordlist"
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -63,9 +64,10 @@ type App struct {
 	activeScanMu     sync.Mutex
 	activeScanCancel map[int64]*activeScanHandle
 
-	rules   *rules.Set
-	scanner *scanner.Scanner
-	ws      *wsStore
+	rules     *rules.Set
+	scanner   *scanner.Scanner
+	ws        *wsStore
+	wordlists *wordlist.Store
 
 	// AI assistant (MCP) endpoint.
 	mcpMu  sync.Mutex
@@ -87,6 +89,10 @@ func NewApp() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	wl, err := wordlist.New(dir)
+	if err != nil {
+		return nil, err
+	}
 	return &App{
 		ca:               ca,
 		store:            history.New(0),
@@ -95,6 +101,7 @@ func NewApp() (*App, error) {
 		rules:            rules.NewSet(),
 		scanner:          scanner.New(),
 		ws:               newWSStore(),
+		wordlists:        wl,
 		activeScanCancel: map[int64]*activeScanHandle{},
 	}, nil
 }
@@ -422,6 +429,39 @@ func hostOnlyApp(authority string) string {
 		return authority[:i]
 	}
 	return authority
+}
+
+// ---- Wordlists --------------------------------------------------------------
+
+// ListWordlists returns every payload list, built-in and saved, for the
+// Intruder payload editor.
+func (a *App) ListWordlists() []wordlist.Entry { return a.wordlists.List() }
+
+// GetWordlist returns a list's lines by name.
+func (a *App) GetWordlist(name string) ([]string, error) {
+	lines, ok := a.wordlists.Get(name)
+	if !ok {
+		return nil, fmt.Errorf("wordlist %q not found", name)
+	}
+	return lines, nil
+}
+
+// SaveWordlist stores a named list, replacing a saved one of the same name, and
+// returns the refreshed list of wordlists.
+func (a *App) SaveWordlist(name string, lines []string) ([]wordlist.Entry, error) {
+	if err := a.wordlists.Save(name, lines); err != nil {
+		return nil, err
+	}
+	return a.wordlists.List(), nil
+}
+
+// DeleteWordlist removes a saved list (built-ins stay) and returns the
+// refreshed list of wordlists.
+func (a *App) DeleteWordlist(name string) ([]wordlist.Entry, error) {
+	if err := a.wordlists.Delete(name); err != nil {
+		return nil, err
+	}
+	return a.wordlists.List(), nil
 }
 
 // ---- WebSocket sessions -----------------------------------------------------
