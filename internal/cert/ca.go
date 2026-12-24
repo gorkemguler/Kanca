@@ -8,6 +8,7 @@
 package cert
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -17,7 +18,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math/big"
 	"net"
 	"os"
@@ -33,6 +36,9 @@ const (
 	// Kept short because leaves are cheap to regenerate and short lifetimes
 	// limit the blast radius if one is ever exported.
 	leafValidity = 90 * 24 * time.Hour
+	// maxLeaves is how many of them are kept. A new one takes a fraction of a
+	// millisecond, so what doesn't fit is no loss.
+	maxLeaves = 5000
 	// organization is embedded in generated certificates.
 	organization   = "Kanca Proxy"
 	rootCommonName = "Kanca Root CA"
@@ -42,7 +48,7 @@ const (
 // key pair. It is safe for concurrent use.
 type Authority struct {
 	rootCert *x509.Certificate
-	rootKey  *ecdsa.PrivateKey
+	rootKey  crypto.PrivateKey
 	rootPEM  []byte
 
 	mu    sync.RWMutex
@@ -56,8 +62,8 @@ type Authority struct {
 	serial uint64
 }
 
-// NewAuthority loads a root CA from dir, generating and persisting a new one
-// when none exists yet. The files created are ca-cert.pem and ca-key.pem.
+// NewAuthority loads the root CA in dir, or puts a new one there when there is
+// none. The files are ca-cert.pem and ca-key.pem.
 func NewAuthority(dir string) (*Authority, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("cert: create dir: %w", err)
@@ -68,21 +74,31 @@ func NewAuthority(dir string) (*Authority, error) {
 	certPEM, certErr := os.ReadFile(certPath)
 	keyPEM, keyErr := os.ReadFile(keyPath)
 	if certErr == nil && keyErr == nil {
-		a, err := authorityFromPEM(certPEM, keyPEM)
-		if err == nil {
+		if a, err := authorityFromPEM(certPEM, keyPEM); err == nil {
 			return a, nil
 		}
-		// Fall through and regenerate if the stored pair is unusable.
+	}
+	// A CA that can't be read now may be the one the user's browser trusts, and
+	// one that can't be used may be the user's own. Neither is overwritten.
+	for _, err := range []error{certErr, keyErr} {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("cert: read ca: %w", err)
+		}
+	}
+	for _, path := range []string{certPath, keyPath} {
+		if err := os.Rename(path, path+".old"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("cert: set old ca aside: %w", err)
+		}
 	}
 
-	a, err := generateAuthority()
+	a, rootKey, err := generateAuthority()
 	if err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(certPath, a.rootPEM, 0o644); err != nil {
 		return nil, fmt.Errorf("cert: write ca cert: %w", err)
 	}
-	keyOut, err := marshalECKey(a.rootKey)
+	keyOut, err := marshalECKey(rootKey)
 	if err != nil {
 		return nil, err
 	}
@@ -95,17 +111,18 @@ func NewAuthority(dir string) (*Authority, error) {
 // NewEphemeralAuthority builds an in-memory authority that is never persisted.
 // Useful for tests and for one-off sessions.
 func NewEphemeralAuthority() (*Authority, error) {
-	return generateAuthority()
+	a, _, err := generateAuthority()
+	return a, err
 }
 
-func generateAuthority() (*Authority, error) {
+func generateAuthority() (*Authority, *ecdsa.PrivateKey, error) {
 	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("cert: generate root key: %w", err)
+		return nil, nil, fmt.Errorf("cert: generate root key: %w", err)
 	}
 	serial, err := randomSerial()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -122,42 +139,28 @@ func generateAuthority() (*Authority, error) {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &rootKey.PublicKey, rootKey)
 	if err != nil {
-		return nil, fmt.Errorf("cert: create root cert: %w", err)
+		return nil, nil, fmt.Errorf("cert: create root cert: %w", err)
 	}
 	rootCert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return nil, fmt.Errorf("cert: parse root cert: %w", err)
+		return nil, nil, fmt.Errorf("cert: parse root cert: %w", err)
 	}
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("cert: generate leaf key: %w", err)
-	}
-	return &Authority{
-		rootCert: rootCert,
-		rootKey:  rootKey,
-		rootPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		cache:    make(map[string]*tls.Certificate),
-		leafKey:  leafKey,
-	}, nil
+	a, err := newAuthority(rootCert, rootKey)
+	return a, rootKey, err
 }
 
 func authorityFromPEM(certPEM, keyPEM []byte) (*Authority, error) {
-	certBlock, _ := pem.Decode(certPEM)
-	if certBlock == nil {
-		return nil, fmt.Errorf("cert: invalid ca cert pem")
-	}
-	rootCert, err := x509.ParseCertificate(certBlock.Bytes)
+	pair, err := tls.X509KeyPair(certPEM, keyPEM) // refuses two that don't belong together
 	if err != nil {
-		return nil, fmt.Errorf("cert: parse ca cert: %w", err)
+		return nil, fmt.Errorf("cert: parse ca: %w", err)
 	}
-	keyBlock, _ := pem.Decode(keyPEM)
-	if keyBlock == nil {
-		return nil, fmt.Errorf("cert: invalid ca key pem")
+	if time.Now().After(pair.Leaf.NotAfter) {
+		return nil, errors.New("cert: the ca has expired")
 	}
-	rootKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("cert: parse ca key: %w", err)
-	}
+	return newAuthority(pair.Leaf, pair.PrivateKey)
+}
+
+func newAuthority(rootCert *x509.Certificate, rootKey crypto.PrivateKey) (*Authority, error) {
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("cert: generate leaf key: %w", err)
@@ -165,7 +168,7 @@ func authorityFromPEM(certPEM, keyPEM []byte) (*Authority, error) {
 	return &Authority{
 		rootCert: rootCert,
 		rootKey:  rootKey,
-		rootPEM:  pem.EncodeToMemory(certBlock),
+		rootPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootCert.Raw}),
 		cache:    make(map[string]*tls.Certificate),
 		leafKey:  leafKey,
 	}, nil
@@ -180,21 +183,22 @@ func (a *Authority) RootCertPEM() []byte {
 }
 
 // CertForName returns a leaf certificate valid for the given host, generating
-// and caching it on first use. host may be a DNS name or an IP literal.
+// and caching it on first use, and anew before it expires. host may be a DNS
+// name or an IP literal.
 func (a *Authority) CertForName(host string) (*tls.Certificate, error) {
 	host = normalizeHost(host)
 
 	a.mu.RLock()
-	if c, ok := a.cache[host]; ok {
-		a.mu.RUnlock()
+	c := a.cache[host]
+	a.mu.RUnlock()
+	if lasts(c) {
 		return c, nil
 	}
-	a.mu.RUnlock()
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// Re-check: another goroutine may have generated it while we waited.
-	if c, ok := a.cache[host]; ok {
+	if c := a.cache[host]; lasts(c) {
 		return c, nil
 	}
 
@@ -202,8 +206,16 @@ func (a *Authority) CertForName(host string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(a.cache) >= maxLeaves {
+		clear(a.cache)
+	}
 	a.cache[host] = leaf
 	return leaf, nil
+}
+
+// lasts reports whether a cached leaf can be used for another day.
+func lasts(c *tls.Certificate) bool {
+	return c != nil && (c.Leaf == nil || time.Until(c.Leaf.NotAfter) > 24*time.Hour)
 }
 
 func (a *Authority) newLeaf(host string) (*tls.Certificate, error) {
