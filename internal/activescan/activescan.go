@@ -245,12 +245,7 @@ func (r *runner) dispatch(raw []byte, pinned bool) *proxy.Flow {
 	if r.cfg.BeforeSend != nil && !r.cfg.BeforeSend() {
 		return nil
 	}
-	var f *proxy.Flow
-	if pinned {
-		f = r.sender.SendTo(r.ctx, raw, r.cfg.Scheme, r.cfg.Host)
-	} else {
-		f = r.sender.Send(r.ctx, raw, r.cfg.Scheme, r.cfg.Host)
-	}
+	f := r.sender.Send(r.ctx, raw, r.cfg.Scheme, r.cfg.Host)
 	if f.Error != "" {
 		return nil
 	}

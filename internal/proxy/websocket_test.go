@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,5 +213,112 @@ func TestWebSocketUpgradeNotBrokenByHopByHopStripping(t *testing.T) {
 	h.Set("Connection", "keep-alive, Upgrade")
 	if !isWebSocketUpgrade(h) {
 		t.Fatal("comma-separated Connection token list not handled")
+	}
+}
+
+// openWS performs a WebSocket handshake through r and returns the connection,
+// or the response if the server declined.
+func openWS(t *testing.T, r *rig, host, extra string) (net.Conn, *bufio.Reader, *http.Response) {
+	t.Helper()
+	conn, err := net.Dial("tcp", r.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintf(conn, "GET http://%s/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nOrigin: https://app.example\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n%s\r\n",
+		host, host, randomWSKey(t), extra)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn, br, resp
+}
+
+// The handshake is a request like any other: it shows in the history, where its
+// Origin and cookies matter, under the number of the WebSocket it opened.
+func TestWebSocketHandshakeIsRecorded(t *testing.T) {
+	backend := wsEchoServer(t)
+	defer backend.Close()
+	opened := make(chan int64, 1)
+	r := newRig(t, func(p *Proxy) { p.OnWSOpen(func(id int64, _, _ string) { opened <- id }) })
+	_, _, resp := openWS(t, r, backend.Addr().String(), "")
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	f := r.waitFlow(t, "the handshake", func(f *Flow) bool { return f.StatusCode == http.StatusSwitchingProtocols })
+	if id := <-opened; id != f.ID {
+		t.Errorf("WebSocket #%d was opened by request #%d", id, f.ID)
+	}
+	for _, want := range []string{"Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Origin: https://app.example\r\n"} {
+		if !strings.Contains(string(f.Request.Raw), want) {
+			t.Errorf("recorded request lacks %q:\n%s", want, f.Request.Raw)
+		}
+	}
+}
+
+// Compressed messages would be unreadable, so compression isn't offered.
+func TestWebSocketCompressionIsNotOffered(t *testing.T) {
+	offered := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		offered <- r.Header.Get("Sec-WebSocket-Extensions")
+		http.Error(w, "no sockets here", http.StatusForbidden)
+	}))
+	defer srv.Close()
+	r := newRig(t)
+	_, _, resp := openWS(t, r, strings.TrimPrefix(srv.URL, "http://"), "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n")
+	if got := <-offered; got != "" {
+		t.Errorf("the server was offered %q", got)
+	}
+	// A server that declines answers like to any other request.
+	if got := body(t, resp, nil); resp.StatusCode != http.StatusForbidden || got != "no sockets here\n" {
+		t.Errorf("the client got %d %q", resp.StatusCode, got)
+	}
+	r.waitFlow(t, "the declined handshake", func(f *Flow) bool {
+		return f.StatusCode == http.StatusForbidden && f.Response.BodyString() == "no sockets here\n"
+	})
+}
+
+func TestWebSocketsOfUnrecordedHostsStayPrivate(t *testing.T) {
+	backend := wsEchoServer(t)
+	defer backend.Close()
+	r := newRig(t, func(p *Proxy) {
+		p.SetScope(func(host string) bool { return host == "target.example" })
+		p.OnWSOpen(func(int64, string, string) { t.Error("a WebSocket outside the targets was recorded") })
+		p.OnWSFrame(func(int64, string, string, WSFrame) { t.Error("a message outside the targets was recorded") })
+	})
+	conn, br, _ := openWS(t, r, backend.Addr().String(), "")
+	if err := writeWSFrame(conn, WSOpText, true, []byte("private")); err != nil {
+		t.Fatal(err)
+	}
+	if _, f, err := readWSFrame(br); err != nil || string(f.Payload) != "private" {
+		t.Fatalf("echo %q, %v", f.Payload, err)
+	}
+	if n := len(r.flows()); n != 0 {
+		t.Fatalf("%d flows recorded", n)
+	}
+}
+
+func TestStopClosesWebSockets(t *testing.T) {
+	backend := wsEchoServer(t)
+	defer backend.Close()
+	closed := make(chan struct{})
+	r := newRig(t, func(p *Proxy) { p.OnWSClose(func(int64, string, string) { close(closed) }) })
+	_, br, _ := openWS(t, r, backend.Addr().String(), "")
+	start := time.Now()
+	if err := r.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Stop waited %v for a WebSocket that would never end", d)
+	}
+	if _, err := br.ReadByte(); err == nil {
+		t.Fatal("the WebSocket is still open")
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the WebSocket wasn't reported as closed")
 	}
 }

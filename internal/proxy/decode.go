@@ -5,53 +5,71 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 )
 
+// maxDecodedBytes caps what a compressed body may unpack to. A 1 MB response
+// can otherwise claim a gigabyte of memory. Tests lower it.
+var maxDecodedBytes = 64 << 20
+
 // DecodeBody returns a human-readable form of body given the message headers,
 // transparently undoing Content-Encoding when it recognises the scheme
 // (gzip, deflate). It returns the decoded bytes and the encoding that was
-// removed; when nothing is decoded it returns the original body and "".
+// removed; when nothing is decoded it returns the original body and "". A body
+// that was cut short, or unpacks to more than maxDecodedBytes, is decoded as
+// far as it goes.
 //
 // This is display-only: the proxy always forwards the original on-the-wire
 // bytes untouched. Encodings it cannot handle (e.g. br, zstd) are left as-is;
 // LimitAcceptEncoding keeps servers from choosing them.
 func DecodeBody(headers http.Header, body []byte) (decoded []byte, encoding string) {
+	decoded, encoding, _ = decodeBody(headers, body)
+	return decoded, encoding
+}
+
+// decodeBody is DecodeBody that also reports whether decoded is all of it.
+func decodeBody(headers http.Header, body []byte) (decoded []byte, encoding string, whole bool) {
 	enc := strings.ToLower(strings.TrimSpace(headers.Get("Content-Encoding")))
 	if enc == "" || len(body) == 0 {
-		return body, ""
+		return body, "", true
 	}
 	switch enc {
 	case "gzip", "x-gzip":
-		if out, err := readAllFrom(func() (io.ReadCloser, error) {
-			return gzip.NewReader(bytes.NewReader(body))
-		}); err == nil {
-			return out, enc
+		if r, err := gzip.NewReader(bytes.NewReader(body)); err == nil {
+			if out, whole, ok := LimitDecoded(r); ok {
+				return out, enc, whole
+			}
 		}
 	case "deflate":
 		// Prefer zlib-wrapped (the spec), fall back to a raw DEFLATE stream
 		// which some servers send instead.
-		if out, err := readAllFrom(func() (io.ReadCloser, error) {
-			return zlib.NewReader(bytes.NewReader(body))
-		}); err == nil {
-			return out, enc
+		if r, err := zlib.NewReader(bytes.NewReader(body)); err == nil {
+			if out, whole, ok := LimitDecoded(r); ok {
+				return out, enc, whole
+			}
 		}
-		if out, err := io.ReadAll(flate.NewReader(bytes.NewReader(body))); err == nil {
-			return out, enc
+		if out, whole, ok := LimitDecoded(flate.NewReader(bytes.NewReader(body))); ok {
+			return out, enc, whole
 		}
 	}
-	return body, ""
+	return body, "", true
 }
 
-func readAllFrom(open func() (io.ReadCloser, error)) ([]byte, error) {
-	r, err := open()
-	if err != nil {
-		return nil, err
+// LimitDecoded reads a decompressor, stopping at maxDecodedBytes. ok is false
+// if the data isn't in its format; whole is false if the output is only the
+// beginning, because it is too large or the input ends early.
+func LimitDecoded(r io.Reader) (out []byte, whole, ok bool) {
+	out, err := io.ReadAll(io.LimitReader(r, int64(maxDecodedBytes)+1))
+	if len(out) > maxDecodedBytes {
+		return out[:maxDecodedBytes], false, true
 	}
-	defer r.Close()
-	return io.ReadAll(r)
+	if err != nil {
+		return out, false, errors.Is(err, io.ErrUnexpectedEOF) && len(out) > 0
+	}
+	return out, true, true
 }
 
 // decodable are the content codings DecodeBody can undo.

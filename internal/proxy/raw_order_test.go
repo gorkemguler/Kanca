@@ -30,10 +30,20 @@ func TestRawHeadersAreInStableSortedOrder(t *testing.T) {
 		"User-Agent: v",
 		"X-Alpha: v",
 		"X-Zeta: v",
-		"Content-Length: 0",
 	}
 	got := strings.Split(strings.TrimSuffix(first, "\r\n\r\n"), "\r\n")
 	if !slices.Equal(got, want) {
 		t.Fatalf("header order:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Content-Length: 0 is shown where it is sent: a GET without a body carries
+// none, a POST does.
+func TestEmptyBodyIsAnnouncedOnlyWhereItIsSent(t *testing.T) {
+	for method, want := range map[string]bool{"GET": false, "DELETE": false, "POST": true, "PUT": true} {
+		req, _ := http.NewRequest(method, "http://example.com/", nil)
+		if got := strings.Contains(string(requestToRaw(req, nil)), "Content-Length: 0"); got != want {
+			t.Errorf("%s: Content-Length: 0 shown = %v, want %v", method, got, want)
+		}
 	}
 }

@@ -3,9 +3,13 @@
 package history
 
 import (
+	"bytes"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/gorkemguler/kanca/internal/proxy"
 )
@@ -25,17 +29,23 @@ type Entry struct {
 	Comment    string `json:"comment,omitempty"`
 	Highlight  string `json:"highlight,omitempty"`
 	Error      string `json:"error,omitempty"`
+	InProgress bool   `json:"inProgress,omitempty"`
 }
 
 // Store is a ring buffer of flows keyed by ID with a fast index for retrieval.
+// The flows in it are never modified: a change replaces the flow with a copy.
 type Store struct {
-	mu    sync.RWMutex
-	max   int
-	order []int64
-	byID  map[int64]*proxy.Flow
+	mu       sync.RWMutex
+	max      int
+	maxBytes int64
+	order    []int64
+	byID     map[int64]*proxy.Flow
+	bytes    int64
+	evicted  int
 
 	// listeners are notified (id) whenever a flow is added.
 	listeners []func(int64)
+	onEvict   func(ids []int64)
 }
 
 // New returns a store that retains at most max flows (0 or negative means an
@@ -50,6 +60,23 @@ func New(max int) *Store {
 	}
 }
 
+// LimitBytes makes the store drop its oldest flows once those it retains take
+// more than n bytes. 0 means no limit.
+func (s *Store) LimitBytes(n int64) {
+	s.mu.Lock()
+	s.maxBytes = n
+	s.evict()
+	s.mu.Unlock()
+}
+
+// Evicted reports how many flows were dropped to stay within the limits since
+// the store was last cleared.
+func (s *Store) Evicted() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.evicted
+}
+
 // Subscribe registers fn to be called with the ID of each newly added flow.
 func (s *Store) Subscribe(fn func(int64)) {
 	s.mu.Lock()
@@ -57,25 +84,100 @@ func (s *Store) Subscribe(fn func(int64)) {
 	s.mu.Unlock()
 }
 
-// Add records a flow, evicting the oldest when at capacity.
+// OnEvict registers fn to be called with the IDs of the flows that Add drops to
+// stay within the limits.
+func (s *Store) OnEvict(fn func(ids []int64)) {
+	s.mu.Lock()
+	s.onEvict = fn
+	s.mu.Unlock()
+}
+
+// Add records a flow, evicting the oldest when at capacity. A flow with an ID
+// that is already there replaces it, as one in progress is by its complete
+// version, and keeps the comment and highlight the user gave it.
 func (s *Store) Add(f *proxy.Flow) {
 	s.mu.Lock()
-	if _, exists := s.byID[f.ID]; !exists {
+	if old, exists := s.byID[f.ID]; !exists {
 		s.order = append(s.order, f.ID)
+	} else {
+		s.bytes -= size(old)
+		if f.Comment == "" && f.Highlight == "" && (old.Comment != "" || old.Highlight != "") {
+			f = annotated(f, old.Comment, old.Highlight)
+		}
 	}
 	s.byID[f.ID] = f
-	for len(s.order) > s.max {
-		oldest := s.order[0]
-		s.order = s.order[1:]
-		delete(s.byID, oldest)
-	}
+	s.bytes += size(f)
+	dropped := s.evict()
 	listeners := make([]func(int64), len(s.listeners))
 	copy(listeners, s.listeners)
+	onEvict := s.onEvict
 	s.mu.Unlock()
 
 	for _, fn := range listeners {
 		fn(f.ID)
 	}
+	if onEvict != nil && len(dropped) > 0 {
+		onEvict(dropped)
+	}
+}
+
+// Load replaces the contents with flows, for instance those of a project file.
+// Subscribers aren't notified.
+func (s *Store) Load(flows []*proxy.Flow) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.clear(len(flows))
+	for _, f := range flows {
+		if old, exists := s.byID[f.ID]; exists {
+			s.bytes -= size(old)
+		} else {
+			s.order = append(s.order, f.ID)
+		}
+		s.byID[f.ID] = f
+		s.bytes += size(f)
+	}
+	s.evict()
+}
+
+// Append adds flows, for instance imported ones, without notifying
+// subscribers. None may have the ID of one that is there.
+func (s *Store) Append(flows []*proxy.Flow) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range flows {
+		s.order = append(s.order, f.ID)
+		s.byID[f.ID] = f
+		s.bytes += size(f)
+	}
+	s.evict()
+}
+
+// evict drops the oldest flows until the limits are met and returns their IDs.
+// The newest one stays whatever its size. The caller holds mu.
+func (s *Store) evict() []int64 {
+	n := 0
+	for len(s.order)-n > 1 && (len(s.order)-n > s.max || s.maxBytes > 0 && s.bytes > s.maxBytes) {
+		oldest := s.order[n]
+		s.bytes -= size(s.byID[oldest])
+		delete(s.byID, oldest)
+		n++
+	}
+	dropped := s.order[:n:n]
+	s.order = s.order[n:]
+	s.evicted += n
+	return dropped
+}
+
+// size estimates the memory a flow takes.
+func size(f *proxy.Flow) int64 {
+	n := 2048 // the struct, headers and index entries
+	for _, m := range []*proxy.Message{&f.Request, &f.Response} {
+		n += len(m.Raw)
+		if tail := len(m.Raw) - len(m.Body); len(m.Body) > 0 && (tail < 0 || &m.Raw[tail] != &m.Body[0]) {
+			n += len(m.Body) // stored apart from Raw
+		}
+	}
+	return int64(n)
 }
 
 // Snapshot returns all retained flows in capture order (oldest first). The
@@ -111,9 +213,13 @@ func (s *Store) Len() int {
 // Clear discards all retained flows.
 func (s *Store) Clear() {
 	s.mu.Lock()
-	s.order = nil
-	s.byID = make(map[int64]*proxy.Flow, 1024)
+	s.clear(1024)
 	s.mu.Unlock()
+}
+
+func (s *Store) clear(room int) {
+	s.order, s.bytes, s.evicted = nil, 0, 0
+	s.byID = make(map[int64]*proxy.Flow, room)
 }
 
 // Annotate sets a flow's user comment and highlight colour. Empty strings
@@ -125,17 +231,23 @@ func (s *Store) Annotate(id int64, comment, highlight string) bool {
 	if !ok {
 		return false
 	}
-	f.Comment, f.Highlight = comment, highlight
+	s.byID[id] = annotated(f, comment, highlight)
 	return true
+}
+
+func annotated(f *proxy.Flow, comment, highlight string) *proxy.Flow {
+	cp := *f
+	cp.Comment, cp.Highlight = comment, highlight
+	return &cp
 }
 
 // Filter narrows which entries List returns.
 type Filter struct {
-	// Text matches (case-insensitive) against host, path and method.
+	// Text matches (case-insensitive) against method, host, path and comment.
 	Text string
 	// Methods, when non-empty, restricts to these HTTP methods.
 	Methods []string
-	// OnlyInScope, when set with a Scope func, hides out-of-scope hosts.
+	// Scope, when set, hides the hosts it doesn't accept.
 	Scope func(host string) bool
 	// HideStatus lists status codes to omit (e.g. 404s).
 	HideStatus map[int]bool
@@ -165,43 +277,116 @@ func (f Filter) matches(e *proxy.Flow) bool {
 	}
 	if f.Text != "" {
 		needle := strings.ToLower(f.Text)
-		hay := strings.ToLower(e.Method + " " + e.Host + " " + e.Path)
-		if strings.Contains(hay, needle) {
-			return true
-		}
-		if f.SearchBodies {
-			if bytesContainsFold(e.Request.Body, needle) || bytesContainsFold(e.Response.DecodedBody(), needle) {
-				return true
-			}
-		}
-		return false
+		hay := strings.ToLower(e.Method + " " + e.Host + " " + e.Path + " " + e.Comment)
+		return strings.Contains(hay, needle) || f.SearchBodies &&
+			(containsFold(e.Request.Body, needle) || containsFold(e.Response.DecodedBody(), needle))
 	}
 	return true
 }
 
-// bytesContainsFold reports whether b contains the lowercased needle,
-// case-insensitively, without allocating a full lowercased copy of b.
-func bytesContainsFold(b []byte, lowerNeedle string) bool {
-	return strings.Contains(strings.ToLower(string(b)), lowerNeedle)
+// containsFold reports whether b contains the lower-case needle, whatever the
+// case in b. It copies b only for a needle that isn't plain ASCII.
+func containsFold(b []byte, needle string) bool {
+	for i := 0; i < len(needle); i++ {
+		if needle[i] >= utf8.RuneSelf {
+			return strings.Contains(strings.ToLower(string(b)), needle)
+		}
+	}
+	if needle == "" {
+		return true
+	}
+	// Jump between occurrences of the first letter, in either case.
+	lower, upper := needle[0], needle[0]
+	if 'a' <= lower && lower <= 'z' {
+		upper -= 'a' - 'A'
+	}
+	nextLower, nextUpper := -1, -1 // the next occurrence of each, once looked up
+	for i := 0; i+len(needle) <= len(b); i++ {
+		if nextLower < i {
+			nextLower = indexFrom(b, i, lower)
+		}
+		if nextUpper < i {
+			nextUpper = indexFrom(b, i, upper)
+		}
+		if i = min(nextLower, nextUpper); i+len(needle) > len(b) {
+			break
+		}
+		if equalFoldASCII(b[i:i+len(needle)], needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// indexFrom returns the index of c in b at or after i, or len(b).
+func indexFrom(b []byte, i int, c byte) int {
+	if j := bytes.IndexByte(b[i:], c); j >= 0 {
+		return i + j
+	}
+	return len(b)
+}
+
+func equalFoldASCII(b []byte, lower string) bool {
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // List returns matching entries newest-first. A zero Filter returns all.
 func (s *Store) List(filter Filter) []Entry {
+	return entries(s.Snapshot(), filter)
+}
+
+// Entries returns the entries of those among ids that are retained and match,
+// newest first.
+func (s *Store) Entries(ids []int64, filter Filter) []Entry {
 	s.mu.RLock()
-	flows := make([]*proxy.Flow, 0, len(s.order))
-	for _, id := range s.order {
-		if f := s.byID[id]; f != nil && filter.matches(f) {
+	flows := make([]*proxy.Flow, 0, len(ids))
+	for _, id := range ids {
+		if f := s.byID[id]; f != nil {
 			flows = append(flows, f)
 		}
 	}
 	s.mu.RUnlock()
+	return entries(flows, filter)
+}
 
-	sort.Slice(flows, func(i, j int) bool { return flows[i].ID > flows[j].ID })
-
-	out := make([]Entry, 0, len(flows))
-	for _, f := range flows {
-		out = append(out, toEntry(f))
+// entries filters flows on all processors, since searching bodies means
+// unpacking them. It doesn't hold the store's lock, so capturing goes on.
+func entries(flows []*proxy.Flow, filter Filter) []Entry {
+	keep := make([]bool, len(flows))
+	match := func(i int) { keep[i] = filter.matches(flows[i]) }
+	if workers := min(runtime.GOMAXPROCS(0), len(flows)); filter.SearchBodies && workers > 1 {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := int(next.Add(1)) - 1; i < len(flows); i = int(next.Add(1)) - 1 {
+					match(i)
+				}
+			}()
+		}
+		wg.Wait()
+	} else {
+		for i := range flows {
+			match(i)
+		}
 	}
+	out := make([]Entry, 0, len(flows))
+	for i, f := range flows {
+		if keep[i] {
+			out = append(out, toEntry(f))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
 	return out
 }
 
@@ -219,6 +404,7 @@ func toEntry(f *proxy.Flow) Entry {
 		Comment:    f.Comment,
 		Highlight:  f.Highlight,
 		Error:      f.Error,
+		InProgress: f.InProgress,
 	}
 }
 

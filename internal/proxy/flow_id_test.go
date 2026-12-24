@@ -55,3 +55,20 @@ func TestHeldItemsShareTheFlowIDAndIDsDontSkip(t *testing.T) {
 		t.Fatalf("consecutive flows got IDs %v; numbers should not skip", ids)
 	}
 }
+
+func TestReservedFlowIDsAreNeverHandedOut(t *testing.T) {
+	next := nextFlowID() + 100
+	if shift := ReserveFlowIDs(next, next+9); shift != 0 {
+		t.Fatalf("free IDs were moved by %d", shift)
+	}
+	if id := nextFlowID(); id != next+10 {
+		t.Fatalf("the next flow got #%d, want #%d", id, next+10)
+	}
+	shift := ReserveFlowIDs(1, 5)
+	if shift != next+10 {
+		t.Fatalf("used IDs were moved by %d, want %d", shift, next+10)
+	}
+	if id := nextFlowID(); id != 5+shift+1 {
+		t.Fatalf("the next flow got #%d, want #%d", id, 5+shift+1)
+	}
+}

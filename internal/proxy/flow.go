@@ -39,40 +39,44 @@ type Flow struct {
 	StatusCode int `json:"statusCode"`
 	// Error holds a transport-level failure message, if the round trip failed.
 	Error string `json:"error,omitempty"`
-	// Comment and Highlight are user annotations set from the UI.
+	// InProgress reports that the transaction is still running: the response
+	// hasn't arrived, or not all of it (a download, an event stream). The same
+	// ID is reported again as it grows and once it is complete.
+	InProgress bool `json:"inProgress,omitempty"`
+	// Comment and Highlight are user annotations set from the UI, or the mark
+	// of the tool that sent the request.
 	Comment   string `json:"comment,omitempty"`
 	Highlight string `json:"highlight,omitempty"`
-
-	// responseClose mirrors the upstream response's Connection: close so the
-	// tunnel loop knows not to reuse the decrypted connection.
-	responseClose bool
-
-	// responseStream is the complete, live response body when the stored
-	// snapshot was truncated at maxBodyBytes. The tunnel relays it to the
-	// client after roundTrip returns, so a large response is never shortened.
-	// It is nil for flows that do not need relaying (e.g. Sender results).
-	responseStream io.ReadCloser
-	// responseProto and responseStatus preserve the upstream status line for
-	// relaying a truncated response without rebuilding it from StatusCode.
-	responseProto  string
-	responseStatus string
 }
 
-// Message is a serialisable snapshot of one side of a transaction. Headers are
-// stored raw so the exact on-the-wire ordering is preserved for editing and
-// replay; Body holds the fully buffered payload.
+// The Highlight of requests that a tool sent rather than the user's browser.
+const (
+	ByAI     = "ai"
+	BySpider = "spider"
+)
+
+// Message is a serialisable snapshot of one side of a transaction.
 type Message struct {
 	// Raw is the complete message (start line + headers + CRLF + body) as
 	// bytes. It is the source of truth the repeater edits and resends.
 	Raw     []byte      `json:"-"`
 	Headers http.Header `json:"headers"`
-	Body    []byte      `json:"-"`
+	// Body is the payload. It shares memory with Raw; neither may be modified.
+	Body []byte `json:"-"`
 	// ContentLength is the declared length; -1 when unknown.
 	ContentLength int64 `json:"contentLength"`
-	// Truncated reports that Body holds only the first maxBodyBytes of the
-	// payload. The full message is still forwarded; only the stored snapshot
-	// is capped.
+	// Truncated reports that Body isn't the whole payload: it is over
+	// maxBodyBytes, of which only the snapshot is cut (the message is still
+	// forwarded in full), or the client left before it had all arrived.
 	Truncated bool `json:"truncated,omitempty"`
+}
+
+// newMessage describes raw, a message that ends in a body of bodyLen bytes.
+func newMessage(raw []byte, bodyLen int, headers http.Header, contentLength int64, truncated bool) Message {
+	return Message{
+		Raw: raw, Headers: headers, Body: raw[len(raw)-bodyLen:],
+		ContentLength: contentLength, Truncated: truncated,
+	}
 }
 
 // BodyString returns the body as text for display. Callers that need to know
@@ -87,6 +91,19 @@ var flowSeq int64
 // nextFlowID hands out process-unique, monotonically increasing flow IDs.
 func nextFlowID() int64 { return atomic.AddInt64(&flowSeq, 1) }
 
+// ReserveFlowIDs makes room for saved flows whose IDs run from first to last.
+// It returns what to add to them so that no flow of this process has, or will
+// get, the same ID: 0 as long as those IDs weren't used yet.
+func ReserveFlowIDs(first, last int64) int64 {
+	for {
+		used := atomic.LoadInt64(&flowSeq)
+		shift := max(0, used+1-first)
+		if atomic.CompareAndSwapInt64(&flowSeq, used, last+shift) {
+			return shift
+		}
+	}
+}
+
 // captureBody buffers at most maxBodyBytes for inspection and leaves a reader
 // in place that replays the complete body, so callers can still forward the
 // message downstream. A nil body yields an empty slice. Bodies larger than
@@ -94,7 +111,7 @@ func nextFlowID() int64 { return atomic.AddInt64(&flowSeq, 1) }
 // reader serves the prefix followed by the rest of the original stream, so
 // forwarding is never shortened.
 func captureBody(rc *io.ReadCloser) ([]byte, error) {
-	if rc == nil || *rc == nil {
+	if rc == nil || *rc == nil || *rc == http.NoBody {
 		return []byte{}, nil
 	}
 	head, err := io.ReadAll(io.LimitReader(*rc, maxBodyBytes+1))
@@ -102,7 +119,7 @@ func captureBody(rc *io.ReadCloser) ([]byte, error) {
 		// A read error makes the rest of the stream unusable, but leave a
 		// readable (partial) body rather than a closed one.
 		_ = (*rc).Close()
-		*rc = io.NopCloser(bytes.NewReader(head))
+		*rc = bufferedBody(head)
 		return head, err
 	}
 	if len(head) > maxBodyBytes {
@@ -114,8 +131,18 @@ func captureBody(rc *io.ReadCloser) ([]byte, error) {
 		return head[:maxBodyBytes], errBodyTooLarge
 	}
 	_ = (*rc).Close()
-	*rc = io.NopCloser(bytes.NewReader(head))
+	*rc = bufferedBody(head)
 	return head, nil
+}
+
+// bufferedBody returns a body that serves b. An empty one is http.NoBody: that
+// is how net/http knows there is nothing to send, where it would announce any
+// other reader as a chunked body and refuse to retry on a fresh connection.
+func bufferedBody(b []byte) io.ReadCloser {
+	if len(b) == 0 {
+		return http.NoBody
+	}
+	return io.NopCloser(bytes.NewReader(b))
 }
 
 // replayReadCloser replays a buffered prefix and then continues with the

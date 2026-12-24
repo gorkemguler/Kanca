@@ -2,89 +2,84 @@ package proxy
 
 import (
 	"bytes"
-	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"strconv"
+	"sync"
 )
 
-// writeCapturedResponse relays a captured Flow's response through a standard
-// http.ResponseWriter (the plain-HTTP proxy path).
-func writeCapturedResponse(w http.ResponseWriter, f *Flow) {
-	dst := w.Header()
-	for k, vs := range f.Response.Headers {
-		if _, hop := hopByHopHeaders[http.CanonicalHeaderKey(k)]; hop {
-			continue
-		}
-		if http.CanonicalHeaderKey(k) == "Content-Length" {
-			continue
-		}
-		for _, v := range vs {
-			dst.Add(k, v)
-		}
-	}
-	status := f.StatusCode
-	if status == 0 {
-		status = http.StatusOK
-	}
-	if f.Response.Truncated && f.responseStream != nil {
-		// The stored body is only the inspected prefix; stream the complete
-		// upstream payload so the client receives what the server sent.
-		if f.Response.ContentLength >= 0 {
-			dst.Set("Content-Length", fmt.Sprintf("%d", f.Response.ContentLength))
-		}
-		w.WriteHeader(status)
-		_, _ = io.Copy(w, f.responseStream)
-		_ = f.responseStream.Close()
-		return
-	}
-	dst.Set("Content-Length", fmt.Sprintf("%d", len(f.Response.Body)))
-	w.WriteHeader(status)
-	_, _ = w.Write(f.Response.Body)
+// reply frames a response body for the client. How the server framed it (as
+// chunks, or by closing the connection) was undone when it was read.
+type reply struct {
+	w       io.Writer
+	chunked bool
 }
 
-// writeCapturedResponseConn writes a captured response directly onto a raw
-// (decrypted-tunnel) connection. f.Response.Raw is already a well-formed
-// HTTP/1.1 message with a corrected Content-Length, but it only holds the
-// stored prefix; truncated responses are relayed as a head plus their live
-// body stream.
-func writeCapturedResponseConn(conn net.Conn, f *Flow) error {
-	if !f.Response.Truncated || f.responseStream == nil {
-		_, err := conn.Write(f.Response.Raw)
-		return err
+// startReply sends a response's status line and headers.
+func (s *session) startReply(req *http.Request, resp *http.Response) (*reply, error) {
+	r := &reply{w: s.conn}
+	length := resp.ContentLength
+	if bodyless(req.Method, resp.StatusCode) {
+		length = declaredLength(resp.Header)
+		r.w = io.Discard // an edited method can bring a body nobody asked for
+	} else if resp.Body == http.NoBody {
+		length = 0
+	} else if length < 0 {
+		if req.ProtoAtLeast(1, 1) {
+			r.chunked = true
+		} else {
+			s.closing = true // the end of the connection is the end of the body
+		}
 	}
-
 	var head bytes.Buffer
-	proto := f.responseProto
-	if proto == "" {
-		proto = "HTTP/1.1"
+	head.WriteString("HTTP/1.1 " + statusLine(resp) + "\r\n")
+	writeHeaders(&head, resp.Header, length, false)
+	if r.chunked {
+		head.WriteString("Transfer-Encoding: chunked\r\n")
 	}
-	status := f.responseStatus
-	if status == "" {
-		status = fmt.Sprintf("%d %s", f.StatusCode, http.StatusText(f.StatusCode))
-	}
-	fmt.Fprintf(&head, "%s %s\r\n", proto, status)
-	n := f.Response.ContentLength
-	if n < 0 {
-		// No declared length: delimit the body by closing the connection.
-		f.responseClose = true
+	if s.closing {
 		head.WriteString("Connection: close\r\n")
 	}
-	writeHeadersLen(&head, f.Response.Headers, n)
 	head.WriteString("\r\n")
+	_, err := s.conn.Write(head.Bytes())
+	return r, err
+}
 
-	if _, err := conn.Write(head.Bytes()); err != nil {
-		_ = f.responseStream.Close()
-		return err
+// A relay buffer leaves room around the data for a chunk's size line and line
+// ending, so that a chunk is sent with one write and without copying.
+const (
+	relaySize  = 32 << 10
+	chunkRoom  = 8 // "8000\r\n" fits
+	chunkAfter = 2 // "\r\n"
+)
+
+var relayBuffers = sync.Pool{New: func() any {
+	b := make([]byte, chunkRoom+relaySize+chunkAfter)
+	return &b
+}}
+
+// replyData is the part of a relay buffer that data is read into.
+func replyData(buf []byte) []byte { return buf[chunkRoom : chunkRoom+relaySize] }
+
+// send writes the first n bytes of a relay buffer's data.
+func (r *reply) send(buf []byte, n int) error {
+	start, end := chunkRoom, chunkRoom+n
+	if r.chunked {
+		size := strconv.FormatInt(int64(n), 16) + "\r\n"
+		start -= len(size)
+		copy(buf[start:], size)
+		copy(buf[end:], "\r\n")
+		end += chunkAfter
 	}
-	_, err := io.Copy(conn, f.responseStream)
-	_ = f.responseStream.Close()
+	_, err := r.w.Write(buf[start:end])
 	return err
 }
 
-// writeRawError sends a minimal 502 back over a raw connection.
-func writeRawError(conn net.Conn, msg string) {
-	body := []byte(msg)
-	fmt.Fprintf(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body))
-	_, _ = conn.Write(body)
+// end marks the end of the body.
+func (r *reply) end() error {
+	if !r.chunked {
+		return nil
+	}
+	_, err := io.WriteString(r.w, "0\r\n\r\n")
+	return err
 }

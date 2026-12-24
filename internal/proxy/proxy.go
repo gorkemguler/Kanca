@@ -8,14 +8,14 @@
 package proxy
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -29,8 +29,6 @@ type Config struct {
 	Addr string
 	// CA issues per-host leaf certificates for HTTPS interception.
 	CA *cert.Authority
-	// UpstreamProxy, when set, routes outbound traffic through another proxy.
-	UpstreamProxy string
 	// InsecureUpstream disables verification of upstream server certificates.
 	// Enabled by default because the operator is deliberately inspecting
 	// traffic and target environments frequently use self-signed certs.
@@ -42,35 +40,49 @@ type Proxy struct {
 	cfg         Config
 	ca          *cert.Authority
 	interceptor *Interceptor
-	transport   *http.Transport
+	dialer      *net.Dialer
+	upstreamTLS *tls.Config
+	// transport and lanTransport carry plain-HTTP requests, from this computer
+	// and from other devices. CONNECT tunnels have transports of their own.
+	transport    *http.Transport
+	lanTransport *http.Transport
 
 	mu       sync.Mutex
 	listener net.Listener
-	server   *http.Server
 	running  bool
-	// serveErr holds the background Serve failure, if any (a clean Shutdown
-	// reports http.ErrServerClosed and is not stored). Read via ServeErr().
+	conns    map[*clientConn]struct{}
+	// drained is closed when the last client connection ends after Stop.
+	drained chan struct{}
+	// ctx ends everything still in progress when Stop runs out of patience.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// serveErr holds the background listener failure, if any. Read it via
+	// ServeErr().
 	serveErr error
 
-	// onFlow is called once per completed transaction. May be nil.
-	onFlowMu sync.RWMutex
-	onFlow   func(*Flow)
-
-	// scopeMu guards the optional in-scope host filter.
-	scopeMu sync.RWMutex
+	// hooks guards the optional callbacks below; a nil one is a no-op.
+	hooks sync.RWMutex
+	// onFlow is called for every transaction; see OnFlow.
+	onFlow func(*Flow)
+	// inScope limits which hosts are recorded.
 	inScope func(host string) bool
+	// rewrite changes the raw bytes of a request ("request") or response
+	// ("response") on their way through; rewrites says whether it might.
+	rewrite  func(phase, host string, raw []byte) []byte
+	rewrites func(phase, host string) bool
+	// passthrough picks the hosts whose TLS is left alone.
+	passthrough func(host string) bool
+	allowLocal  func(host string) bool
+	onWSOpen    func(id int64, host, url string)
+	onWSFrame   func(id int64, host, url string, f WSFrame)
+	onWSClose   func(id int64, host, url string)
 
-	// rewriteMu guards the optional match-and-replace hook. It rewrites the
-	// raw bytes of a request ("request") or response ("response") in place on
-	// the wire; a nil hook is a no-op.
-	rewriteMu sync.RWMutex
-	rewrite   func(phase, host string, raw []byte) []byte
+	// remoteClient tells other devices from this computer; tests replace it.
+	remoteClient func(net.Conn) bool
 
-	// wsMu guards the optional WebSocket observability hooks.
-	wsMu      sync.RWMutex
-	onWSOpen  func(id int64, host, url string)
-	onWSFrame func(id int64, host, url string, f WSFrame)
-	onWSClose func(id int64, host, url string)
+	// distrusted remembers when a host's refused handshake was last recorded.
+	distrustMu sync.Mutex
+	distrusted map[string]time.Time
 }
 
 // New constructs a Proxy. cfg.CA is required.
@@ -81,24 +93,19 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.Addr == "" {
 		cfg.Addr = "127.0.0.1:8080"
 	}
-	tr := &http.Transport{
-		Proxy:                 nil,
-		ForceAttemptHTTP2:     false, // we speak HTTP/1.1 to keep flows editable
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: cfg.InsecureUpstream, //nolint:gosec // deliberate for interception
-			MinVersion:         tls.VersionTLS10,
-		},
-	}
 	p := &Proxy{
 		cfg:         cfg,
 		ca:          cfg.CA,
 		interceptor: newInterceptor(),
-		transport:   tr,
+		dialer:      newDialer(),
+		upstreamTLS: upstreamTLS(cfg.InsecureUpstream),
+		conns:       make(map[*clientConn]struct{}),
+		distrusted:  make(map[string]time.Time),
+
+		remoteClient: isRemote,
 	}
+	p.transport = p.newTransport(false)
+	p.lanTransport = p.newTransport(true)
 	return p, nil
 }
 
@@ -107,114 +114,149 @@ func (p *Proxy) Interceptor() *Interceptor { return p.interceptor }
 
 // SetRewriter installs a match-and-replace hook applied to the raw bytes of
 // each request (phase "request") and response (phase "response") before they
-// go on the wire. Pass nil to disable rewriting.
+// go on the wire. Compressed responses reach it unpacked. Pass nil to disable
+// rewriting.
 func (p *Proxy) SetRewriter(fn func(phase, host string, raw []byte) []byte) {
-	p.rewriteMu.Lock()
+	p.hooks.Lock()
 	p.rewrite = fn
-	p.rewriteMu.Unlock()
+	p.hooks.Unlock()
 }
 
-func (p *Proxy) applyRewrite(phase, host string, raw []byte) []byte {
-	p.rewriteMu.RLock()
-	fn := p.rewrite
-	p.rewriteMu.RUnlock()
-	if fn == nil {
-		return raw
+// SetRewriteFilter says which messages the rewriter may change. A response has
+// to arrive in full before it can be rewritten, so without a filter none of
+// them can be passed on as they arrive.
+func (p *Proxy) SetRewriteFilter(fn func(phase, host string) bool) {
+	p.hooks.Lock()
+	p.rewrites = fn
+	p.hooks.Unlock()
+}
+
+// rewriter returns the hook to run on a message, or nil if none applies.
+func (p *Proxy) rewriter(dir Direction, host string) func(raw []byte) []byte {
+	p.hooks.RLock()
+	rewrite, applies := p.rewrite, p.rewrites
+	p.hooks.RUnlock()
+	if rewrite == nil || applies != nil && !applies(string(dir), host) {
+		return nil
 	}
-	return fn(phase, host, raw)
+	return func(raw []byte) []byte { return rewrite(string(dir), host, raw) }
 }
 
-// OnFlow registers a callback invoked for every completed transaction.
+// SetPassthrough leaves the TLS of the hosts fn accepts alone: their tunnels
+// are connected through as they are, neither decrypted nor recorded. Apps that
+// pin their certificates only work that way.
+func (p *Proxy) SetPassthrough(fn func(host string) bool) {
+	p.hooks.Lock()
+	p.passthrough = fn
+	p.hooks.Unlock()
+}
+
+func (p *Proxy) passes(host string) bool {
+	p.hooks.RLock()
+	fn := p.passthrough
+	p.hooks.RUnlock()
+	return fn != nil && fn(host)
+}
+
+// OnFlow registers a callback invoked for every completed transaction. One
+// that takes long is also reported while it runs, with InProgress set and the
+// same ID.
 func (p *Proxy) OnFlow(fn func(*Flow)) {
-	p.onFlowMu.Lock()
+	p.hooks.Lock()
 	p.onFlow = fn
-	p.onFlowMu.Unlock()
+	p.hooks.Unlock()
 }
 
 // OnHold registers a callback invoked whenever a transaction is paused by the
 // interceptor and awaits a decision.
 func (p *Proxy) OnHold(fn func(*Held)) { p.interceptor.setOnHold(fn) }
 
+// OnRelease registers a callback invoked when a held transaction leaves the
+// queue: it was decided on, or its client gave up waiting.
+func (p *Proxy) OnRelease(fn func(id int64)) { p.interceptor.setOnRelease(fn) }
+
 // OnWSOpen registers a callback invoked once a WebSocket upgrade completes
-// successfully (upstream replied 101) and frame bridging begins.
+// successfully (upstream replied 101) and frame bridging begins. id is that of
+// the handshake's Flow.
 func (p *Proxy) OnWSOpen(fn func(id int64, host, url string)) {
-	p.wsMu.Lock()
+	p.hooks.Lock()
 	p.onWSOpen = fn
-	p.wsMu.Unlock()
+	p.hooks.Unlock()
 }
 
 // OnWSFrame registers a callback invoked for each successfully decoded
 // WebSocket frame crossing an open connection, in either direction.
 func (p *Proxy) OnWSFrame(fn func(id int64, host, url string, f WSFrame)) {
-	p.wsMu.Lock()
+	p.hooks.Lock()
 	p.onWSFrame = fn
-	p.wsMu.Unlock()
+	p.hooks.Unlock()
 }
 
 // OnWSClose registers a callback invoked once a WebSocket connection's
 // bridging ends (either side closed or errored).
 func (p *Proxy) OnWSClose(fn func(id int64, host, url string)) {
-	p.wsMu.Lock()
+	p.hooks.Lock()
 	p.onWSClose = fn
-	p.wsMu.Unlock()
+	p.hooks.Unlock()
 }
 
 func (p *Proxy) emitWSOpen(id int64, host, url string) {
-	p.wsMu.RLock()
+	p.hooks.RLock()
 	fn := p.onWSOpen
-	p.wsMu.RUnlock()
+	p.hooks.RUnlock()
 	if fn != nil {
 		fn(id, host, url)
 	}
 }
 
 func (p *Proxy) emitWSFrame(id int64, host, url string, f WSFrame) {
-	p.wsMu.RLock()
+	p.hooks.RLock()
 	fn := p.onWSFrame
-	p.wsMu.RUnlock()
+	p.hooks.RUnlock()
 	if fn != nil {
 		fn(id, host, url, f)
 	}
 }
 
 func (p *Proxy) emitWSClose(id int64, host, url string) {
-	p.wsMu.RLock()
+	p.hooks.RLock()
 	fn := p.onWSClose
-	p.wsMu.RUnlock()
+	p.hooks.RUnlock()
 	if fn != nil {
 		fn(id, host, url)
 	}
 }
 
-// SetScope restricts interception/recording to hosts for which fn returns
-// true. A nil fn (the default) records everything.
+// SetScope restricts recording to hosts for which fn returns true. A nil fn
+// (the default) records everything.
 func (p *Proxy) SetScope(fn func(host string) bool) {
-	p.scopeMu.Lock()
+	p.hooks.Lock()
 	p.inScope = fn
-	p.scopeMu.Unlock()
+	p.hooks.Unlock()
 }
 
 func (p *Proxy) hostInScope(host string) bool {
-	p.scopeMu.RLock()
+	p.hooks.RLock()
 	fn := p.inScope
-	p.scopeMu.RUnlock()
-	if fn == nil {
-		return true
-	}
-	return fn(host)
+	p.hooks.RUnlock()
+	return fn == nil || fn(host)
 }
 
 func (p *Proxy) emit(f *Flow) {
-	p.onFlowMu.RLock()
+	p.hooks.RLock()
 	fn := p.onFlow
-	p.onFlowMu.RUnlock()
+	p.hooks.RUnlock()
 	if fn != nil {
 		fn(f)
 	}
 }
 
 // Addr returns the address the proxy is (or will be) listening on.
-func (p *Proxy) Addr() string { return p.cfg.Addr }
+func (p *Proxy) Addr() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cfg.Addr
+}
 
 // ServeErr returns the background listener failure, if the server died
 // outside a clean Stop.
@@ -238,356 +280,157 @@ func (p *Proxy) Start() error {
 	}
 	p.listener = ln
 	p.cfg.Addr = ln.Addr().String()
-	p.server = &http.Server{
-		Handler:      http.HandlerFunc(p.handle),
-		ReadTimeout:  0, // interception may pause reads indefinitely
-		WriteTimeout: 0,
-	}
 	p.running = true
 	p.serveErr = nil
-	go func() {
-		if err := p.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			p.mu.Lock()
-			p.serveErr = err
-			p.mu.Unlock()
-		}
-	}()
+	p.ctx, p.cancel = context.WithCancel(context.Background())
+	go p.accept(ln)
 	return nil
 }
 
-// Stop gracefully shuts the proxy down.
-func (p *Proxy) Stop(ctx context.Context) error {
+// accept serves connections until the listener closes. Other errors, such as
+// running out of file descriptors, pass once connections end.
+func (p *Proxy) accept(ln net.Listener) {
+	var delay time.Duration
+	for {
+		conn, err := ln.Accept()
+		if err == nil {
+			delay = 0
+			go p.serveConn(conn)
+			continue
+		}
+		if errors.Is(err, net.ErrClosed) || delay >= 10*time.Second {
+			p.mu.Lock()
+			if p.running && p.listener == ln {
+				p.serveErr = err
+			}
+			p.mu.Unlock()
+			return
+		}
+		delay = max(5*time.Millisecond, 2*delay)
+		time.Sleep(delay)
+	}
+}
+
+// clientConn is a connection from a client, tracked so Stop can end it.
+type clientConn struct {
+	net.Conn
+	// idle reports that nothing would be lost by closing it: no request is
+	// being served, or it carries a stream that doesn't end by itself.
+	idle bool
+}
+
+// track registers a connection, or returns nil if the proxy is stopped.
+func (p *Proxy) track(conn net.Conn) *clientConn {
 	p.mu.Lock()
-	srv, ln := p.server, p.listener
-	p.running = false
-	p.mu.Unlock()
-	if srv == nil {
+	defer p.mu.Unlock()
+	if !p.running {
 		return nil
 	}
-	// Release any paused transactions first. A held request blocks inside
-	// hold() with its handler goroutine still running, so a graceful
-	// Shutdown would otherwise wait on it until ctx expires (or forever, if
-	// the caller passed a context without a deadline).
+	c := &clientConn{Conn: conn, idle: true}
+	p.conns[c] = struct{}{}
+	return c
+}
+
+func (p *Proxy) untrack(c *clientConn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.conns, c)
+	if len(p.conns) == 0 && p.drained != nil {
+		close(p.drained)
+		p.drained = nil
+	}
+}
+
+// setIdle notes whether c may be closed at any time. It reports false if the
+// proxy has been stopped and c should end.
+func (p *Proxy) setIdle(c *clientConn, idle bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c.idle = idle
+	return p.running
+}
+
+func (p *Proxy) serveConn(conn net.Conn) {
+	defer conn.Close()
+	c := p.track(conn)
+	if c == nil {
+		return
+	}
+	defer p.untrack(c)
+	defer func() {
+		// As in net/http, a bug must not take the whole app down with it.
+		if r := recover(); r != nil {
+			log.Printf("proxy: panic serving %s: %v\n%s", conn.RemoteAddr(), r, debug.Stack())
+		}
+	}()
+	s := newSession(p, c, conn)
+	s.remote = p.remoteClient(conn)
+	s.transport = p.transport
+	if s.remote {
+		s.transport = p.lanTransport
+	}
+	s.serve()
+}
+
+// stopGrace is how long Stop waits for responses on their way to clients when
+// its context sets no deadline.
+const stopGrace = 3 * time.Second
+
+// Stop shuts the proxy down: the port is released and held requests are let
+// through at once, responses under way get until ctx ends (at most stopGrace
+// if it has no deadline), and then every connection is closed, CONNECT tunnels
+// included, so nothing is relayed or recorded after it returns.
+func (p *Proxy) Stop(ctx context.Context) error {
+	p.mu.Lock()
+	if !p.running {
+		p.mu.Unlock()
+		return nil
+	}
+	p.running = false
+	ln, cancel := p.listener, p.cancel
+	defer cancel()
+	var drained chan struct{}
+	if len(p.conns) > 0 {
+		drained = make(chan struct{})
+		p.drained = drained
+	}
+	for c := range p.conns {
+		if c.idle {
+			_ = c.Close()
+		}
+	}
+	p.mu.Unlock()
+
+	err := ln.Close()
+	// A held request would keep its connection busy until someone decided.
 	p.interceptor.SetEnabled(false)
 	p.interceptor.SetInterceptResponses(false)
 	p.interceptor.ForwardAll()
-	err := srv.Shutdown(ctx)
-	// Shutdown only closes listeners Serve has picked up. Right after Start,
-	// Serve's goroutine may not have run yet, and the socket would stay bound
-	// until it does; close it here so the port is free once Stop returns.
-	if ln != nil {
-		_ = ln.Close()
+
+	if drained != nil {
+		if _, ok := ctx.Deadline(); !ok {
+			var done context.CancelFunc
+			ctx, done = context.WithTimeout(ctx, stopGrace)
+			defer done()
+		}
+		select {
+		case <-drained:
+		case <-ctx.Done():
+			cancel()
+			p.mu.Lock()
+			for c := range p.conns {
+				_ = c.Close()
+			}
+			p.mu.Unlock()
+			select {
+			case <-drained:
+			case <-time.After(time.Second): // stuck in a callback
+			}
+		}
 	}
+	p.transport.CloseIdleConnections()
+	p.lanTransport.CloseIdleConnections()
 	return err
-}
-
-// handle is the top-level HTTP handler. CONNECT establishes an HTTPS tunnel we
-// terminate for inspection; everything else is a plain-HTTP proxy request.
-func (p *Proxy) handle(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
-		p.handleConnect(w, r)
-		return
-	}
-	p.handleHTTP(w, r)
-}
-
-// handleHTTP proxies a plain (non-tunnelled) HTTP request.
-func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
-	if p.serveBuiltinIfTargeted(w, r) {
-		return
-	}
-	if r.URL.Scheme == "" {
-		r.URL.Scheme = "http"
-	}
-	if r.URL.Host == "" {
-		r.URL.Host = r.Host
-	}
-	if isWebSocketUpgrade(r.Header) {
-		// A WebSocket handshake is not a request/response transaction: it
-		// hijacks the connection and bridges frames for the connection's
-		// lifetime, so it bypasses the normal capture/interception pipeline.
-		p.handleWebSocketPlain(w, r)
-		return
-	}
-	f := p.roundTrip("http", r.Host, r)
-	if f == nil {
-		http.Error(w, "dropped by interceptor", http.StatusForbidden)
-		return
-	}
-	if f.Error != "" && f.StatusCode == 0 {
-		http.Error(w, f.Error, http.StatusBadGateway)
-		return
-	}
-	writeCapturedResponse(w, f)
-}
-
-// tlsHandshakeRecord is the first byte of every TLS connection (a handshake
-// record carrying the ClientHello).
-const tlsHandshakeRecord = 0x16
-
-// peekedConn reads through r, so bytes already peeked off the connection are
-// not lost.
-type peekedConn struct {
-	net.Conn
-	r *bufio.Reader
-}
-
-func (c *peekedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
-
-// handleConnect accepts a tunnel and serves the HTTP inside it. Usually that is
-// TLS, which is terminated with a generated leaf certificate; but Chromium also
-// tunnels plain ws:// through CONNECT, so a tunnel that doesn't open with a TLS
-// handshake is served as plaintext HTTP.
-func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
-		return
-	}
-	rawConn, _, err := hj.Hijack()
-	if err != nil {
-		return
-	}
-	defer rawConn.Close()
-
-	if _, err := rawConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
-		return
-	}
-
-	br := bufio.NewReader(rawConn)
-	first, err := br.Peek(1)
-	if err != nil {
-		return
-	}
-	clientConn := &peekedConn{Conn: rawConn, r: br}
-	if first[0] != tlsHandshakeRecord {
-		p.serveTunnel(clientConn, r.Host, "http")
-		return
-	}
-
-	host := hostOnly(r.Host)
-	leaf, err := p.ca.CertForName(host)
-	if err != nil {
-		return
-	}
-	tlsConn := tls.Server(clientConn, &tls.Config{
-		Certificates: []tls.Certificate{*leaf},
-		MinVersion:   tls.VersionTLS10,
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			// Honour SNI so wildcard/virtual hosts get the right leaf.
-			if hello.ServerName != "" {
-				return p.ca.CertForName(hello.ServerName)
-			}
-			return leaf, nil
-		},
-	})
-	if err := tlsConn.Handshake(); err != nil {
-		return
-	}
-	defer tlsConn.Close()
-
-	p.serveTunnel(tlsConn, r.Host, "https")
-}
-
-// serveTunnel reads sequential HTTP requests off a tunnel connection (decrypted
-// for "https", as-is for "http") and proxies each to the upstream authority,
-// writing responses back in order.
-func (p *Proxy) serveTunnel(conn net.Conn, authority, scheme string) {
-	br := bufio.NewReader(conn)
-	for {
-		req, err := http.ReadRequest(br)
-		if err != nil {
-			return // client closed the tunnel or sent garbage
-		}
-		req.URL.Scheme = scheme
-		req.URL.Host = authority
-		if req.Host == "" {
-			req.Host = authority
-		}
-
-		if isBuiltinAuthority(authority) {
-			if err := p.serveBuiltinTunnel(conn, req); err != nil || req.Close {
-				return
-			}
-			continue
-		}
-
-		if isWebSocketUpgrade(req.Header) {
-			// Bridging takes over the connection for its remaining lifetime;
-			// once it returns there is nothing left to read further requests
-			// from, so the tunnel's request loop ends here.
-			p.handleWebSocketTunnel(conn, br, req, authority, scheme)
-			return
-		}
-
-		f := p.roundTrip(scheme, authority, req)
-		if f == nil {
-			return // dropped: tear the tunnel down
-		}
-		if f.Error != "" && f.StatusCode == 0 {
-			writeRawError(conn, f.Error)
-			return
-		}
-		if err := writeCapturedResponseConn(conn, f); err != nil {
-			return
-		}
-		if f.responseClose {
-			return
-		}
-	}
-}
-
-// roundTrip captures a request, applies interception, forwards it upstream,
-// captures the response, records the Flow, and returns it. A nil return means
-// the transaction was dropped by the interceptor.
-func (p *Proxy) roundTrip(scheme, authority string, req *http.Request) *Flow {
-	start := time.Now()
-	host := hostOnly(authority)
-	recording := p.hostInScope(host)
-
-	reqBody, reqBodyErr := captureBody(&req.Body)
-	reqTruncated := errors.Is(reqBodyErr, errBodyTooLarge)
-	LimitAcceptEncoding(req.Header)
-	rawReq := requestToRaw(req, reqBody)
-
-	// Match-and-replace on the outbound request.
-	if rewritten := p.applyRewrite("request", host, rawReq); !bytes.Equal(rewritten, rawReq) {
-		if edited, err := rawToRequest(rewritten, scheme, authority); err == nil {
-			req = edited
-			reqBody, reqBodyErr = captureBody(&req.Body)
-			reqTruncated = errors.Is(reqBodyErr, errBodyTooLarge)
-			rawReq = rewritten
-		}
-	}
-
-	// One ID per transaction: the held request, the held response and the
-	// recorded flow must all carry the same number.
-	id := nextFlowID()
-
-	// Request-side interception.
-	res := p.interceptor.hold(id, DirectionRequest, authority, req.Method, req.URL.String(), rawReq)
-	if res.Decision == DecisionDrop {
-		return nil
-	}
-	if res.EditedRaw != nil {
-		edited, err := rawToRequest(res.EditedRaw, scheme, authority)
-		if err == nil {
-			req = edited
-			reqBody, reqBodyErr = captureBody(&req.Body)
-			reqTruncated = errors.Is(reqBodyErr, errBodyTooLarge)
-			rawReq = res.EditedRaw
-		}
-	}
-
-	f := &Flow{
-		ID:      id,
-		Scheme:  scheme,
-		Method:  req.Method,
-		Host:    authority,
-		Path:    req.URL.RequestURI(),
-		URL:     scheme + "://" + authority + req.URL.RequestURI(),
-		Started: start,
-		Request: Message{
-			Raw: rawReq, Headers: req.Header.Clone(), Body: reqBody,
-			ContentLength: req.ContentLength, Truncated: reqTruncated,
-		},
-	}
-	if reqBodyErr != nil && !reqTruncated {
-		// A genuine read failure, unlike the size cap, may leave the body
-		// incomplete. Keep it for the scanner's error skip.
-		f.Error = "request body: " + reqBodyErr.Error()
-	}
-
-	outReq := prepareOutbound(req)
-	resp, err := p.transport.RoundTrip(outReq)
-	if err != nil {
-		if f.Error != "" {
-			f.Error += "; transport: " + err.Error()
-		} else {
-			f.Error = err.Error()
-		}
-		f.Duration = time.Since(start).Milliseconds()
-		if recording {
-			p.emit(f)
-		}
-		return f
-	}
-
-	respBody, respBodyErr := captureBody(&resp.Body)
-	respTruncated := errors.Is(respBodyErr, errBodyTooLarge)
-	if respBodyErr != nil && !respTruncated && f.Error == "" {
-		f.Error = "response body: " + respBodyErr.Error()
-	}
-	rawResp := responseToRaw(resp, respBody)
-
-	// Match-and-replace on the inbound response.
-	if rewritten := p.applyRewrite("response", host, rawResp); !bytes.Equal(rewritten, rawResp) {
-		if edited, perr := rawToResponse(rewritten, outReq); perr == nil {
-			eb, cerr := captureBody(&edited.Body)
-			respTruncated = errors.Is(cerr, errBodyTooLarge)
-			if resp.Body != nil {
-				_ = resp.Body.Close()
-			}
-			resp, respBody = edited, eb
-			if cerr != nil && !respTruncated && f.Error == "" {
-				f.Error = "response body: " + cerr.Error()
-			}
-			rawResp = rewritten
-		}
-	}
-
-	// Response-side interception.
-	res = p.interceptor.hold(f.ID, DirectionResponse, authority, req.Method, f.URL, rawResp)
-	if res.Decision == DecisionDrop {
-		if resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-		return nil
-	}
-	if res.EditedRaw != nil {
-		if edited, perr := rawToResponse(res.EditedRaw, outReq); perr == nil {
-			eb, cerr := captureBody(&edited.Body)
-			respTruncated = errors.Is(cerr, errBodyTooLarge)
-			if resp.Body != nil {
-				_ = resp.Body.Close()
-			}
-			resp, respBody = edited, eb
-			if cerr != nil && !respTruncated && f.Error == "" {
-				f.Error = "response body: " + cerr.Error()
-			}
-			rawResp = res.EditedRaw
-		}
-	}
-
-	f.StatusCode = resp.StatusCode
-	f.responseClose = resp.Close
-	f.responseStream = resp.Body
-	f.responseProto = resp.Proto
-	f.responseStatus = resp.Status
-	f.Response = Message{
-		Raw: rawResp, Headers: resp.Header.Clone(), Body: respBody,
-		ContentLength: resp.ContentLength, Truncated: respTruncated,
-	}
-	f.Duration = time.Since(start).Milliseconds()
-
-	if recording {
-		p.emit(f)
-	}
-	return f
-}
-
-// prepareOutbound clones the inbound request into one suitable for the
-// upstream transport: absolute URL, live body reader, hop-by-hop headers
-// removed. captureBody has already replaced req.Body with a reader that
-// replays the complete payload, so the declared Content-Length is kept intact
-// and large bodies are forwarded in full rather than as the stored prefix.
-func prepareOutbound(req *http.Request) *http.Request {
-	out := req.Clone(context.Background())
-	out.RequestURI = ""
-	out.Body = req.Body
-	out.ContentLength = req.ContentLength
-	stripHopByHop(out.Header)
-	return out
 }
 
 func hostOnly(authority string) string {

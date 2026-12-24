@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -147,14 +148,13 @@ func TestStopReleasesPortImmediately(t *testing.T) {
 		if err := p.Start(); err != nil {
 			t.Fatal(err)
 		}
-		_, port, _ := net.SplitHostPort(p.Addr())
 		if err := p.Stop(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		ln, err := net.Listen("tcp", "0.0.0.0:"+port)
-		if err != nil {
-			t.Fatalf("round %d: port %s still bound after Stop: %v", i, port, err)
+		// Listening on the port again would tell as well, unless another program
+		// is given it in between.
+		if err := p.listener.(*net.TCPListener).SetDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("round %d: %s is still open after Stop (%v)", i, p.Addr(), err)
 		}
-		ln.Close()
 	}
 }

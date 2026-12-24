@@ -73,16 +73,22 @@ func main() {
 			findings.Inspect(f)
 		}
 	})
-	scopeHosts := scope.Normalize(strings.Split(*scopeArg, ","))
+	scopeHosts, err := scope.ParseAll(strings.Split(*scopeArg, ","))
+	if err != nil {
+		fatal("-scope: %v", err)
+	}
 
 	p, err := proxy.New(proxy.Config{Addr: *addr, CA: ca, InsecureUpstream: *insecure})
 	if err != nil {
 		fatal("creating proxy: %v", err)
 	}
 	p.SetScope(scope.Matcher(scopeHosts))
+	p.SetLocalAccess(scope.Matcher(scopeHosts))
 	p.OnFlow(func(f *proxy.Flow) {
 		store.Add(f)
-		printFlow(f)
+		if !f.InProgress {
+			printFlow(f)
+		}
 	})
 
 	if err := p.Start(); err != nil {

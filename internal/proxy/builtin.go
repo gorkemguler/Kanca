@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
-	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -18,47 +17,24 @@ import (
 // root CA for download. Such requests are neither forwarded nor recorded.
 const builtinHost = "kanca"
 
-// serveBuiltinIfTargeted answers requests addressed to the proxy itself and
-// reports whether it did. That covers absolute-form requests for http://kanca/
-// (a browser routed through the proxy) and origin-form requests, which only
-// arrive when something talks to the listener directly rather than through it.
-func (p *Proxy) serveBuiltinIfTargeted(w http.ResponseWriter, r *http.Request) bool {
-	if r.URL.Host == "" {
-		// Origin-form is never a proxy request. Answer only when the Host header
-		// names this machine; anything else (e.g. a DNS-rebound page) must not be
-		// relayed onward.
-		if !p.isOwnHost(r.Host) {
-			http.Error(w, "Kanca is an HTTP proxy: configure your browser to use it instead of requesting it directly.", http.StatusBadRequest)
-			return true
-		}
-		p.serveBuiltin(w, r, false)
-		return true
-	}
-	if isBuiltinAuthority(r.URL.Host) {
-		p.serveBuiltin(w, r, true)
-		return true
-	}
-	return false
-}
-
 // isBuiltinAuthority reports whether a request targets the proxy's own name.
 func isBuiltinAuthority(authority string) bool {
 	return strings.EqualFold(hostOnly(authority), builtinHost)
 }
 
-// serveBuiltinTunnel answers a request that came through a CONNECT tunnel to
-// the proxy's own name. Over TLS (https://kanca/) the browser only gets an
-// answer if it trusts Kanca's certificate, which is how the extension and the
-// status page tell whether HTTPS interception will work.
-func (p *Proxy) serveBuiltinTunnel(conn net.Conn, req *http.Request) error {
-	rec := &bufferedResponse{header: http.Header{}, code: http.StatusOK}
-	p.serveBuiltin(rec, req, true)
-	resp := &http.Response{
-		StatusCode: rec.code, ProtoMajor: 1, ProtoMinor: 1,
-		Header: rec.header, Body: io.NopCloser(&rec.body),
-		ContentLength: int64(rec.body.Len()), Request: req,
+// serveBuiltin answers a request addressed to the proxy itself: one for
+// http://kanca/ (a browser routed through the proxy), or one that something
+// sent to the listener directly. https://kanca/ arrives through a CONNECT
+// tunnel, and the browser only gets that answer if it trusts Kanca's
+// certificate, which is how the extension and the status page tell whether
+// HTTPS interception will work.
+func (s *session) serveBuiltin(req *http.Request, proxied bool) bool {
+	if req.ContentLength != 0 {
+		s.closing = true // the body isn't read, so nothing can follow it
 	}
-	return resp.Write(conn)
+	w := &bufferedResponse{header: http.Header{}, code: http.StatusOK}
+	s.p.serveBuiltin(w, req, proxied)
+	return s.write(req, w.code, w.header, w.body.Bytes())
 }
 
 // bufferedResponse collects a handler's response so it can be written onto a
