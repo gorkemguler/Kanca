@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorkemguler/kanca/internal/cert"
@@ -33,6 +34,10 @@ type Config struct {
 	// Enabled by default because the operator is deliberately inspecting
 	// traffic and target environments frequently use self-signed certs.
 	InsecureUpstream bool
+	// SharePort lets Start listen on a port that another program already
+	// answers on, where the system allows it. Clients on this computer then
+	// reach only one of the two.
+	SharePort bool
 }
 
 // Proxy is a running (or runnable) intercepting proxy instance.
@@ -273,6 +278,9 @@ func (p *Proxy) Start() error {
 	defer p.mu.Unlock()
 	if p.running {
 		return errors.New("proxy: already running")
+	}
+	if !p.cfg.SharePort && answered(p.cfg.Addr) {
+		return fmt.Errorf("proxy: listen %s: %w", p.cfg.Addr, syscall.EADDRINUSE)
 	}
 	ln, err := net.Listen("tcp", p.cfg.Addr)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"time"
 )
 
 // interfaceAddrs lists the machine's interface addresses; tests replace it.
@@ -18,6 +19,29 @@ func IsWildcard(addr string) bool {
 		return true
 	}
 	return false
+}
+
+// answered reports whether a program on this computer already answers where a
+// proxy on addr would be reached from here. Linux refuses to listen there, but
+// macOS and Windows let one program have 127.0.0.1 and another one every
+// interface on the same port: both seem to run, and only one gets connections.
+func answered(addr string) bool {
+	a, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil || a.Port == 0 {
+		return false // listening tells what's wrong, or picks a free port
+	}
+	if a.IP == nil || a.IP.IsUnspecified() {
+		a.IP = net.IPv4(127, 0, 0, 1)
+	}
+	if !a.IP.IsLoopback() {
+		return false // it might be another computer that answers
+	}
+	conn, err := net.DialTimeout("tcp", a.String(), time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // LANAddrs returns this machine's private IPv4 addresses, the ones a phone on

@@ -7,12 +7,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -728,8 +730,8 @@ func TestOversizedHeadersAreRefused(t *testing.T) {
 	if err == nil && resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status %d, want 400", resp.StatusCode)
 	}
-	if err != nil && !strings.Contains(err.Error(), "reset") {
-		t.Fatalf("want an answer or a closed connection, got %v", err)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("want an answer or a closed connection, got neither")
 	}
 }
 

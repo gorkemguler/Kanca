@@ -75,7 +75,10 @@ func (a *App) SetMobileAccess(allow bool) (ProxyStatus, error) {
 	}
 	st, err := a.StartProxy(next)
 	if err != nil {
-		_, _ = a.StartProxy(prev)
+		// It worked there until now, even if another program is on that port too.
+		if back, err := a.startProxy(prev, true); err == nil {
+			a.emit("proxy:status", back)
+		}
 	}
 	return st, err
 }

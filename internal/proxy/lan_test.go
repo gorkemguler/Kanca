@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -133,6 +134,34 @@ func TestLoopbackPageExplainsHowToAllowPhones(t *testing.T) {
 	}
 	if strings.Contains(page, "<svg xmlns") {
 		t.Fatal("no QR code when phones can't connect")
+	}
+}
+
+// macOS and Windows would let two programs share these, and send what comes from
+// this computer to one of them.
+func TestStartRefusesAPortThatIsAnswered(t *testing.T) {
+	ca, err := cert.NewEphemeralAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{"127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "0.0.0.0"}, {"0.0.0.0", "127.0.0.1"}, {"0.0.0.0", "localhost"}} {
+		other, err := net.Listen("tcp", c[0]+":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, port, _ := net.SplitHostPort(other.Addr().String())
+		addr := net.JoinHostPort(c[1], port)
+		p, _ := New(Config{Addr: addr, CA: ca})
+		if err := p.Start(); !errors.Is(err, syscall.EADDRINUSE) && !errors.Is(err, syscall.Errno(10048)) {
+			t.Errorf("starting on %s next to %s: %v", c[1], c[0], err)
+		}
+		_ = p.Stop(context.Background())
+		other.Close()
+		// Once the other program is gone, so is the obstacle.
+		if err := p.Start(); err != nil {
+			t.Errorf("starting on a free port: %v", err)
+		}
+		_ = p.Stop(context.Background())
 	}
 }
 

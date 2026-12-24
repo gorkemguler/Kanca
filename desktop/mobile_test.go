@@ -87,11 +87,15 @@ func TestMobileAccessFallsBackWhenPortIsTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, port, _ := net.SplitHostPort(st.Addr)
-	// Something else holds the port on another loopback address: the wildcard
-	// bind then fails, while 127.0.0.1 stays free to go back to.
-	blocker, err := net.Listen("tcp", "127.0.0.2:"+port)
+	// Another program takes the port in a way that leaves 127.0.0.1 to go back
+	// to: on every interface, or where the system won't have that, as on Linux,
+	// on another loopback address.
+	blocker, err := net.Listen("tcp", "0.0.0.0:"+port)
 	if err != nil {
-		t.Skipf("127.0.0.2 isn't usable here: %v", err)
+		blocker, err = net.Listen("tcp", "127.0.0.2:"+port)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer blocker.Close()
 

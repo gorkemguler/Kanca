@@ -204,7 +204,7 @@ func (a *App) GetStatus() ProxyStatus {
 // StartProxy binds and starts the intercepting proxy on addr. The UI hears about
 // it as "proxy:status", whoever started it.
 func (a *App) StartProxy(addr string) (ProxyStatus, error) {
-	st, err := a.startProxy(strings.TrimSpace(addr))
+	st, err := a.startProxy(strings.TrimSpace(addr), false)
 	if err == nil {
 		a.saveSettings()
 		a.emit("proxy:status", st)
@@ -212,7 +212,7 @@ func (a *App) StartProxy(addr string) (ProxyStatus, error) {
 	return st, err
 }
 
-func (a *App) startProxy(addr string) (ProxyStatus, error) {
+func (a *App) startProxy(addr string, sharePort bool) (ProxyStatus, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.running {
@@ -224,7 +224,7 @@ func (a *App) startProxy(addr string) (ProxyStatus, error) {
 	if _, _, err := net.SplitHostPort(addr); err != nil {
 		return ProxyStatus{}, fmt.Errorf("%q isn't an address to listen on; use one like 127.0.0.1:8080", addr)
 	}
-	p, err := proxy.New(proxy.Config{Addr: addr, CA: a.ca, InsecureUpstream: true})
+	p, err := proxy.New(proxy.Config{Addr: addr, CA: a.ca, InsecureUpstream: true, SharePort: sharePort})
 	if err != nil {
 		return ProxyStatus{}, err
 	}

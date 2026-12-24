@@ -107,13 +107,16 @@ func TestBadAddressesAreExplained(t *testing.T) {
 			t.Errorf("%q: %v", addr, err)
 		}
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	if _, err := a.StartProxy(l.Addr().String()); err == nil || !strings.Contains(err.Error(), "another program") {
-		t.Error("the address is taken")
+	for _, c := range [][2]string{{"127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "0.0.0.0"}, {"0.0.0.0", "127.0.0.1"}} {
+		l, err := net.Listen("tcp", c[0]+":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		if _, err := a.StartProxy(c[1] + ":" + port); err == nil || !strings.Contains(err.Error(), "another program") {
+			t.Errorf("starting on %s while the port is taken on %s: %v", c[1], c[0], err)
+		}
+		l.Close()
 	}
 	if a.GetStatus().Running {
 		t.Error("the proxy isn't running")
