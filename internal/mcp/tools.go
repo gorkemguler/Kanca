@@ -1,10 +1,15 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
+	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,7 +24,7 @@ import (
 
 // Markers on flows the assistant sent, so the user can tell them apart.
 const (
-	aiHighlight = "ai"
+	aiHighlight = proxy.ByAI
 	aiComment   = "Sent by AI assistant (MCP)"
 )
 
@@ -73,7 +78,7 @@ var toolDefs = []tool{
 	},
 	{
 		Name: "get_sitemap", Title: "Show the site map",
-		Description: "The endpoints observed through the proxy, as a tree per host, with the last method and status seen and how many times each path was hit.",
+		Description: "The endpoints observed through the proxy, as a tree per host, with the last method and status seen and how many times each path was hit. The user's targets come first. Pass host when it is cut short.",
 		InputSchema: obj(map[string]any{
 			"host": map[string]any{"type": "string", "description": "Only this host."},
 		}),
@@ -81,8 +86,12 @@ var toolDefs = []tool{
 	},
 	{
 		Name: "list_findings", Title: "List findings",
-		Description: "Issues found so far by Kanca's passive and active scanners and by AI assistants, with severity, host and the related flow.",
-		InputSchema: obj(map[string]any{}),
+		Description: "Issues found so far by Kanca's passive and active scanners and by AI assistants, most severe first, with the host, the related flows and what the user decided about them (confirmed, resolved, false positive). An issue found on many pages is listed once.",
+		InputSchema: obj(map[string]any{
+			"host":         map[string]any{"type": "string", "description": "Only this host (or its subdomains)."},
+			"min_severity": map[string]any{"type": "string", "enum": severities, "description": "Leave out what is less severe. Default info."},
+			"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 50 issues."},
+		}),
 		Annotations: readOnly,
 	},
 	{
@@ -120,7 +129,7 @@ var toolDefs = []tool{
 		Name: "add_finding", Title: "Record a finding",
 		Description: "Add an issue you found to Kanca's Findings, marked as from AI, for the user to review. Include the evidence: which flows, what you changed and what the response showed.",
 		InputSchema: obj(map[string]any{
-			"severity": map[string]any{"type": "string", "enum": []string{"info", "low", "medium", "high"}},
+			"severity": map[string]any{"type": "string", "enum": severities},
 			"title":    map[string]any{"type": "string", "description": "Short, e.g. \"IDOR in /api/users id\"."},
 			"detail":   map[string]any{"type": "string", "description": "Evidence and how to reproduce."},
 			"flow_id":  map[string]any{"type": "integer", "description": "The flow that demonstrates it."},
@@ -153,6 +162,11 @@ func (s *Server) callTool(name string, args json.RawMessage) (toolResult, bool) 
 	}
 	r, ok := s.runTool(name, args)
 	if ok {
+		if s.opts().Mask {
+			for _, c := range r.Content {
+				c["text"] = s.secrets.maskKnown(c["text"])
+			}
+		}
 		s.record(Activity{
 			At: time.Now(), Tool: name, Action: describeCall(name, args),
 			Result: firstLine(r), Error: r.IsError,
@@ -170,7 +184,7 @@ func (s *Server) runTool(name string, args json.RawMessage) (toolResult, bool) {
 	case "get_sitemap":
 		return s.getSitemap(args), true
 	case "list_findings":
-		return s.listFindings(), true
+		return s.listFindings(args), true
 	case "get_scope":
 		return s.getScope(), true
 	case "send_request":
@@ -304,8 +318,13 @@ func (s *Server) listFlows(args json.RawMessage) toolResult {
 	fmt.Fprintf(&b, "%d flow(s) match; showing %d from offset %d, newest first.\n", total, len(entries), a.Offset)
 	for _, e := range entries {
 		status := fmt.Sprint(e.StatusCode)
-		if e.Error != "" {
+		switch {
+		case e.Error != "":
 			status = "ERROR"
+		case e.InProgress && e.StatusCode == 0:
+			status = "(waiting for the response)"
+		case e.InProgress:
+			status += " (still arriving)"
 		}
 		mark := ""
 		if e.Highlight == aiHighlight {
@@ -345,6 +364,9 @@ func (s *Server) describeFlow(f *proxy.Flow, limit int) string {
 	if f.Highlight == aiHighlight {
 		b.WriteString("(sent by AI)\n")
 	}
+	if f.InProgress {
+		b.WriteString("(still in progress: this is what has arrived so far)\n")
+	}
 	fmt.Fprintf(&b, "Duration: %dms\n\n--- Request ---\n", f.Duration)
 	b.WriteString(s.render(f.Request, limit))
 	if f.Error != "" {
@@ -356,62 +378,101 @@ func (s *Server) describeFlow(f *proxy.Flow, limit int) string {
 	return b.String()
 }
 
+// maskMargin is how much of a body beyond the part that is shown is searched
+// for secrets, so that one the cut goes through is recognised as well.
+const maskMargin = 64 << 10
+
 // render shows a message as raw HTTP with a decoded, truncated body, masking
 // secrets when that option is on.
 func (s *Server) render(m proxy.Message, limit int) string {
 	head, _, _ := splitMessage(string(m.Raw))
 	body, enc := proxy.DecodeBody(m.Headers, m.Body)
-	var bodyText string
+	text := ""
+	if binary := !utf8.Valid(body) || bytes.IndexByte(body, 0) >= 0; !binary {
+		text = string(body[:min(len(body), limit+maskMargin)])
+	}
+	if s.opts().Mask {
+		head, text = s.secrets.maskMessage(head, text)
+	}
 	switch {
-	case len(body) == 0:
-	case !utf8.Valid(body) || strings.ContainsRune(string(body), 0):
-		bodyText = fmt.Sprintf("[binary body, %d bytes]", len(body))
-	default:
-		bodyText = string(body)
-		if len(bodyText) > limit {
-			bodyText = bodyText[:limit] + fmt.Sprintf("\n[... truncated, %d bytes total]", len(body))
-		}
+	case text == "" && len(body) > 0:
+		text = fmt.Sprintf("[binary body, %d bytes]", len(body))
+	case len(text) > limit:
+		text = strings.TrimSuffix(clip(text, limit), "…") + fmt.Sprintf("\n[... truncated, %d bytes total]", len(body))
 	}
 	if enc != "" {
 		head += fmt.Sprintf("\r\n[body shown decoded from %s]", enc)
 	}
-	out := head + "\r\n\r\n" + bodyText
-	if s.opts().Mask {
-		out = s.secrets.maskMessage(out)
-	}
-	return out
+	return head + "\r\n\r\n" + text
 }
 
 func (s *Server) maskTarget(target string) string {
 	if !s.opts().Mask {
 		return target
 	}
-	if path, q, ok := strings.Cut(target, "?"); ok {
-		return path + "?" + s.secrets.maskQuery(q)
-	}
-	return target
+	return s.secrets.maskURL(target)
 }
+
+// maxSitemapLines keeps the site map from filling the assistant's context.
+const maxSitemapLines = 500
 
 func (s *Server) getSitemap(args json.RawMessage) toolResult {
 	var a struct {
 		Host string `json:"host"`
 	}
 	_ = json.Unmarshal(args, &a)
-	var b strings.Builder
+	var roots []*sitemap.Node
 	for _, root := range sitemap.Build(s.deps.Store.Snapshot()) {
-		if a.Host != "" && !hostMatches(hostOnly(strings.TrimPrefix(strings.TrimPrefix(root.Name, "https://"), "http://")), a.Host) {
-			continue
+		if a.Host == "" || hostMatches(hostOnly(root.Name), a.Host) {
+			roots = append(roots, root)
 		}
-		writeNode(&b, root, 0)
 	}
-	if b.Len() == 0 {
+	if len(roots) == 0 {
 		return textResult("The site map is empty: nothing matching has been captured yet.")
+	}
+	// The targets matter most, so they come first.
+	if target := s.deps.Scope(); target != nil {
+		sort.SliceStable(roots, func(i, j int) bool {
+			return target(hostOnly(roots[i].Name)) && !target(hostOnly(roots[j].Name))
+		})
+	}
+	how := "look for them with list_flows and its filter"
+	if len(roots) > 1 {
+		how = "pass host to see them"
+	}
+	var b strings.Builder
+	left := maxSitemapLines
+	for i, root := range roots {
+		if left == 0 {
+			rest := len(roots) - i
+			fmt.Fprintf(&b, "… and %d more host%s; pass host to see one.\n", rest, plural(rest))
+			break
+		}
+		var tree strings.Builder
+		writeNode(&tree, root, 0)
+		lines := strings.SplitAfter(tree.String(), "\n")
+		lines = lines[:len(lines)-1] // what follows the last line break
+		show := len(lines)
+		if show > left {
+			show = left
+			if len(roots) > 1 {
+				show = 1 // just the host, so the others fit too
+			}
+		}
+		b.WriteString(strings.Join(lines[:show], ""))
+		if hidden := len(lines) - show; hidden > 0 {
+			fmt.Fprintf(&b, "  … and %d more path%s; %s.\n", hidden, plural(hidden), how)
+		}
+		left -= show
 	}
 	return textResult("%s", b.String())
 }
 
 func writeNode(b *strings.Builder, n *sitemap.Node, depth int) {
 	b.WriteString(strings.Repeat("  ", depth))
+	if n.Scheme != "" {
+		b.WriteString(n.Scheme + "://")
+	}
 	b.WriteString(n.Name)
 	if n.Method != "" {
 		fmt.Fprintf(b, "  [%s -> %d, flow #%d]", n.Method, n.StatusCode, n.FlowID)
@@ -429,25 +490,112 @@ func plural(n int) string {
 	return "s"
 }
 
-func (s *Server) listFindings() toolResult {
-	fs := s.deps.Scanner.Findings()
-	if len(fs) == 0 {
+// severities are the severities from the least to the most severe.
+var severities = []scanner.Severity{scanner.Info, scanner.Low, scanner.Medium, scanner.High}
+
+// issue is a problem of a host and everything that shows it.
+type issue struct {
+	scanner.Finding
+	found []scanner.Finding
+}
+
+func (s *Server) listFindings(args json.RawMessage) toolResult {
+	var a struct {
+		Host        string           `json:"host"`
+		MinSeverity scanner.Severity `json:"min_severity"`
+		Limit       int              `json:"limit"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return errorResult("invalid arguments: %v", err)
+	}
+	if a.Limit <= 0 || a.Limit > 500 {
+		a.Limit = 50
+	}
+	least := slices.Index(severities, scanner.Severity(strings.ToLower(string(a.MinSeverity))))
+	if a.MinSeverity != "" && least < 0 {
+		return errorResult("min_severity must be info, low, medium or high")
+	}
+	s.deps.Scanner.Wait() // for the checks of what was captured just now
+	all := s.deps.Scanner.Findings()
+	if len(all) == 0 {
 		return textResult("No findings yet.")
 	}
+
+	var issues []*issue
+	byKey := map[scanner.Finding]*issue{}
+	total := 0
+	for _, f := range all {
+		if slices.Index(severities, f.Severity) < least || a.Host != "" && !hostMatches(hostOnly(f.Host), a.Host) {
+			continue
+		}
+		total++
+		if f.Status == scanner.StatusNew {
+			f.Status = ""
+		}
+		key := f
+		key.ID, key.URL, key.FlowID = 0, "", 0
+		if byKey[key] == nil {
+			byKey[key] = &issue{Finding: key}
+			issues = append(issues, byKey[key])
+		}
+		byKey[key].found = append(byKey[key].found, f)
+	}
+	if total == 0 {
+		return textResult("None of the %d finding%s match.", len(all), plural(len(all)))
+	}
+	// What the user is done with comes last.
+	rank := func(i *issue) int {
+		n := slices.Index(severities, i.Severity)
+		if i.Status == scanner.StatusResolved || i.Status == scanner.StatusFalsePos {
+			n -= len(severities)
+		}
+		return n
+	}
+	sort.SliceStable(issues, func(i, j int) bool { return rank(issues[i]) > rank(issues[j]) })
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d finding%s:\n", len(fs), plural(len(fs)))
-	for _, f := range fs {
-		src := ""
-		if f.Source == "ai" {
-			src = " [AI]"
+	fmt.Fprintf(&b, "%d issue%s (%d finding%s), most severe first", len(issues), plural(len(issues)), total, plural(total))
+	if len(issues) > a.Limit {
+		fmt.Fprintf(&b, "; showing %d, so pass limit, host or min_severity to see others", a.Limit)
+		issues = issues[:a.Limit]
+	}
+	b.WriteString(":\n")
+	for _, i := range issues {
+		b.WriteString("[" + strings.ToUpper(string(i.Severity)))
+		if i.Status != "" {
+			b.WriteString(", " + strings.ReplaceAll(string(i.Status), "-", " "))
 		}
-		flow := ""
-		if f.FlowID != 0 {
-			flow = fmt.Sprintf(" (flow #%d)", f.FlowID)
+		fmt.Fprintf(&b, "] %s on %s%s", i.Title, i.Host, i.where())
+		if i.Source == "ai" {
+			b.WriteString(" [AI]")
 		}
-		fmt.Fprintf(&b, "[%s] %s on %s%s%s: %s\n", strings.ToUpper(string(f.Severity)), f.Title, f.Host, flow, src, f.Detail)
+		b.WriteString(": " + i.Detail + "\n")
 	}
 	return textResult("%s", b.String())
+}
+
+// where says which flows show an issue: the first few, if there are many.
+func (i *issue) where() string {
+	const most = 3
+	if len(i.found) == 1 {
+		if id := i.found[0].FlowID; id != 0 {
+			return fmt.Sprintf(" (flow #%d)", id)
+		}
+		return ""
+	}
+	var some []string
+	for _, f := range i.found[:min(len(i.found), most)] {
+		path := "/"
+		if u, err := url.Parse(f.URL); err == nil && u.Path != "" {
+			path = u.EscapedPath()
+		}
+		some = append(some, fmt.Sprintf("%s in flow #%d", path, f.FlowID))
+	}
+	such := ""
+	if len(i.found) > most {
+		such = "such as "
+	}
+	return fmt.Sprintf(" (%d pages, %s%s)", len(i.found), such, strings.Join(some, ", "))
 }
 
 func (s *Server) getScope() toolResult {
@@ -536,9 +684,11 @@ func (s *Server) sendRequest(args json.RawMessage) toolResult {
 	if msg, ok := s.allowed(host); !ok {
 		return errorResult("%s", msg)
 	}
+	if other := s.elsewhere(string(raw)); other != "" {
+		return errorResult("the request names %s, which is not one of the user's targets: a server that hosts several sites would pass it on there. To test how a target handles a forged Host header, use active_scan with plus.", other)
+	}
 	o := s.opts()
-	method, _, _ := strings.Cut(strings.TrimSpace(string(raw)), " ")
-	if strings.EqualFold(method, "DELETE") && !o.AllowDelete {
+	if deleteRe.Match(raw) && !o.AllowDelete {
 		return errorResult("DELETE requests are disabled; the user can allow them in Kanca's AI settings")
 	}
 	s.mu.Lock()
@@ -557,6 +707,37 @@ func (s *Server) sendRequest(args json.RawMessage) toolResult {
 		return errorResult("request failed (recorded as flow #%d): %s", f.ID, f.Error)
 	}
 	return textResult("Recorded as flow #%d.\n\n--- Response ---\n%s", f.ID, s.render(f.Response, maxBody(a.MaxBody)))
+}
+
+// deleteRe matches a request that deletes: by its method, or by one of the
+// ways to give another method that frameworks understand.
+var deleteRe = regexp.MustCompile(`(?i)\A\s*DELETE\s|\r\nX-(?:HTTP-)?Method(?:-Override)?[ \t]*:[ \t]*DELETE\b|[?&\s]_method=DELETE\b`)
+
+// elsewhere returns the host that a request names in its first line or Host
+// header if it isn't a target, and "" otherwise. The connection goes to the
+// target whatever they say, but what answers there may go by them.
+func (s *Server) elsewhere(raw string) string {
+	inScope := s.deps.Scope()
+	head, _, _ := splitMessage(raw)
+	lines := strings.Split(head, "\r\n")
+	var named []string
+	if parts := strings.Fields(lines[0]); len(parts) > 1 {
+		if _, rest, ok := strings.Cut(parts[1], "://"); ok {
+			authority, _, _ := strings.Cut(rest, "/")
+			named = append(named, authority)
+		}
+	}
+	for _, l := range lines[1:] {
+		if k, v, ok := strings.Cut(l, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Host") {
+			named = append(named, strings.TrimSpace(v))
+		}
+	}
+	for _, authority := range named {
+		if host := hostOnly(authority); host != "" && (inScope == nil || !inScope(host)) {
+			return host
+		}
+	}
+	return ""
 }
 
 // normalizeRaw makes a hand-written request parseable: CRLF line endings in
@@ -668,9 +849,7 @@ func (s *Server) addFinding(args json.RawMessage) toolResult {
 		return errorResult("invalid arguments: %v", err)
 	}
 	sev := scanner.Severity(strings.ToLower(a.Severity))
-	switch sev {
-	case scanner.Info, scanner.Low, scanner.Medium, scanner.High:
-	default:
+	if !slices.Contains(severities, sev) {
 		return errorResult("severity must be info, low, medium or high")
 	}
 	if strings.TrimSpace(a.Title) == "" || strings.TrimSpace(a.Detail) == "" {

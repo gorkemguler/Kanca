@@ -33,7 +33,7 @@ func main() {
 	// "kanca mcp-stdio", which bridges stdio JSON-RPC to the local HTTP
 	// endpoint (desktop app or "kanca -mcp").
 	if len(os.Args) > 1 && os.Args[1] == "mcp-stdio" {
-		if err := mcp.RunStdioBridge(defaultCADir(), os.Stdin, os.Stdout); err != nil {
+		if err := mcp.RunStdioBridge(defaultCADir(), "cli", os.Stdin, os.Stdout); err != nil {
 			fatal("mcp-stdio: %v", err)
 		}
 		return

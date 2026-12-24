@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -419,10 +420,80 @@ func TestActiveScanAndFindings(t *testing.T) {
 	}
 }
 
+func TestFindingsAreGrouped(t *testing.T) {
+	fx := newFixture(t)
+	add := func(sev scanner.Severity, title, host, path string, flow int64) int64 {
+		fx.scanner.Add(scanner.Finding{Severity: sev, Title: title, Detail: "why", Host: host, URL: "https://" + host + path, FlowID: flow})
+		all := fx.scanner.Findings()
+		return all[len(all)-1].ID
+	}
+	for i := int64(1); i <= 200; i++ {
+		add(scanner.Medium, "Missing CSP", "shop.test:443", fmt.Sprintf("/p/%d?token=secret", i), i)
+	}
+	fp := add(scanner.High, "SQL injection in id", "shop.test:443", "/a", 201)
+	add(scanner.High, "XSS in q", "api.shop.test", "/b", 202)
+	add(scanner.Info, "Permissive CORS", "cdn.test", "/c", 0)
+	fx.scanner.SetStatus([]int64{fp}, scanner.StatusFalsePos)
+
+	got, _ := fx.call(t, "list_findings", map[string]any{})
+	want := `4 issues (203 findings), most severe first:
+[HIGH] XSS in q on api.shop.test (flow #202): why
+[MEDIUM] Missing CSP on shop.test:443 (200 pages, such as /p/1 in flow #1, /p/2 in flow #2, /p/3 in flow #3): why
+[INFO] Permissive CORS on cdn.test: why
+[HIGH, false positive] SQL injection in id on shop.test:443 (flow #201): why
+`
+	if got != want {
+		t.Fatalf("list_findings:\n%s\nwant:\n%s", got, want)
+	}
+	if got, _ := fx.call(t, "list_findings", map[string]any{"host": "shop.test", "min_severity": "medium", "limit": 1}); !strings.HasPrefix(got, "3 issues (202 findings), most severe first; showing 1,") || strings.Count(got, "\n") != 2 {
+		t.Fatalf("filtered:\n%s", got)
+	}
+	if got, _ := fx.call(t, "list_findings", map[string]any{"host": "other.test"}); !strings.HasPrefix(got, "None of the 203 findings") {
+		t.Fatalf("no match:\n%s", got)
+	}
+	if _, isErr := fx.call(t, "list_findings", map[string]any{"min_severity": "scary"}); !isErr {
+		t.Fatal("an unknown severity was accepted")
+	}
+}
+
+// Everything the user browses is captured, and the map of that can be huge.
+func TestSitemapIsCutShort(t *testing.T) {
+	fx := newFixture(t)
+	fx.scope = []string{"shop.test"}
+	id := int64(0)
+	add := func(host string, pages int) {
+		for i := range pages {
+			id++
+			path := fmt.Sprintf("/p%d", i)
+			fx.store.Add(&proxy.Flow{ID: id, Method: "GET", Scheme: "https", Host: host, Path: path, URL: "https://" + host + path, StatusCode: 200})
+		}
+	}
+	add("ads.test", 700)
+	add("cdn.test", 5)
+	add("shop.test", 300)
+
+	got, _ := fx.call(t, "get_sitemap", map[string]any{})
+	if !strings.HasPrefix(got, "https://shop.test  (300 hits)\n") || !strings.Contains(got, "p299") {
+		t.Fatalf("the target isn't first or complete:\n%s", got[:300])
+	}
+	if !strings.Contains(got, "https://ads.test  (700 hits)\n  … and 700 more paths; pass host to see them.\nhttps://cdn.test  (5 hits)\n  p0") {
+		t.Fatalf("the others:\n%s", got[len(got)-600:])
+	}
+	got, _ = fx.call(t, "get_sitemap", map[string]any{"host": "ads.test"})
+	if n := strings.Count(got, "\n"); n != maxSitemapLines+1 || !strings.Contains(got, "… and 201 more paths; look for them with list_flows") {
+		t.Fatalf("%d lines, ending in:\n%s", n, got[len(got)-200:])
+	}
+}
+
 func TestSecretBoxMasksAndRestores(t *testing.T) {
 	b := newSecretBox()
 	raw := "POST /api?token=abc&page=2 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig\r\nX-Api-Key: k-1\r\nContent-Type: application/json\r\n\r\n{\"user\":{\"name\":\"a\",\"password\":\"p@ss\"}}"
-	masked := b.maskMessage(raw)
+	mask := func() string {
+		head, body, sep := splitMessage(raw)
+		head, body = b.maskMessage(head, body)
+		return head + sep + body
+	}
+	masked := mask()
 	for _, secret := range []string{"token=abc", "eyJhbGci", "k-1", "p@ss"} {
 		if strings.Contains(masked, secret) {
 			t.Errorf("leaked %q in:\n%s", secret, masked)
@@ -433,7 +504,7 @@ func TestSecretBoxMasksAndRestores(t *testing.T) {
 			t.Errorf("lost %q in:\n%s", kept, masked)
 		}
 	}
-	if again := b.maskMessage(raw); again != masked {
+	if again := mask(); again != masked {
 		t.Error("the same secret must always get the same placeholder")
 	}
 	if !strings.Contains(b.unmask(masked), "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig") {
@@ -467,7 +538,7 @@ func TestConfigDefaultsAndPersistence(t *testing.T) {
 	if err := SaveConfig(dir, c); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := os.Stat(filepath.Join(dir, "mcp.json")); st.Mode().Perm() != 0o600 {
+	if st, _ := os.Stat(filepath.Join(dir, "mcp.json")); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("config mode = %v, want 0600 (it holds the token)", st.Mode().Perm())
 	}
 	again, _ := LoadConfig(dir)
@@ -508,7 +579,7 @@ func TestStdioBridgeForwardsToEndpoint(t *testing.T) {
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 `)
 	var out bytes.Buffer
-	if err := RunStdioBridge(dir, in, &out); err != nil {
+	if err := RunStdioBridge(dir, "test", in, &out); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
@@ -516,10 +587,41 @@ func TestStdioBridgeForwardsToEndpoint(t *testing.T) {
 		t.Fatalf("bridge output:\n%s", out.String())
 	}
 
+	// A client drops a server that fails to start, so with Kanca closed the
+	// bridge still starts. Using a tool then says what to do.
 	_ = svc.Stop()
 	out.Reset()
-	_ = RunStdioBridge(dir, strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"ping"}`+"\n"), &out)
-	if !strings.Contains(out.String(), "isn't reachable") || !strings.Contains(out.String(), `"id":3`) {
-		t.Fatalf("with Kanca down the bridge should answer the request with an explanation, got %s", out.String())
+	_ = RunStdioBridge(dir, "1.2.3", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_flows"}}
+{"jsonrpc":"2.0","id":4,"method":"prompts/list"}
+`), &out)
+	type reply struct {
+		Result struct {
+			ProtocolVersion string
+			ServerInfo      struct{ Version string }
+			Tools           []tool
+			IsError         bool
+			Content         []struct{ Text string }
+		}
+		Error *rpcError
+	}
+	var replies []reply
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var r reply
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+		replies = append(replies, r)
+	}
+	if len(replies) != 4 || replies[0].Result.ProtocolVersion != "2025-06-18" || replies[0].Result.ServerInfo.Version != "1.2.3" || len(replies[1].Result.Tools) != len(toolDefs) {
+		t.Fatalf("with Kanca closed the handshake should still work, got\n%s", out.String())
+	}
+	if r := replies[2].Result; !r.IsError || !strings.Contains(r.Content[0].Text, "Kanca isn't running") {
+		t.Fatalf("a tool should say that Kanca isn't running, got\n%s", out.String())
+	}
+	if replies[3].Error == nil {
+		t.Fatalf("anything else should fail, got\n%s", out.String())
 	}
 }

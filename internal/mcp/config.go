@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/gorkemguler/kanca/internal/safefile"
 )
 
 // DefaultAddr is where the endpoint listens; loopback only.
@@ -69,7 +71,7 @@ func SaveConfig(dir string, c Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(configPath(dir), data, 0o600)
+	return safefile.Write(configPath(dir), data)
 }
 
 // NewToken returns a random 256-bit bearer token. crypto/rand failures are
