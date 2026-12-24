@@ -82,35 +82,47 @@ func TestStartSpiderRecordsTargetPages(t *testing.T) {
 	}
 }
 
-func TestSpiderSeeds(t *testing.T) {
-	html, js := http.Header{}, http.Header{}
-	html.Set("Content-Type", "text/html; charset=utf-8")
-	js.Set("Content-Type", "application/json")
-	flow := func(method, host, path string, status int, resp http.Header, cookie, mark string) *proxy.Flow {
-		req := http.Header{}
-		if cookie != "" {
-			req.Set("Cookie", cookie)
+func TestSpiderStart(t *testing.T) {
+	type req struct {
+		method, host, path string
+		status             int
+		cookie, by         string
+	}
+	var flows []*proxy.Flow
+	for _, r := range []req{
+		{"GET", "shop.example:443", "/account", 302, "sid=old", proxy.BySpider}, // before logging in
+		{"GET", "shop.example:443", "/catalog", 200, "sid=old", ""},
+		{"POST", "shop.example:443", "/cart", 200, "sid=new", ""},
+		{"GET", "shop.example:443", "/missing", 404, "sid=new", ""},
+		{"GET", "shop.example:443", "/busy", 503, "sid=new", ""},
+		{"GET", "shop.example:443", "/found", 200, "sid=new", proxy.BySpider},
+		{"GET", "shop.example:443", "/probed", 200, "sid=ai", proxy.ByAI},
+		{"GET", "api.shop.example:443", "/v1", 200, "key=ai", proxy.ByAI},
+		{"GET", "other.example:443", "/", 200, "x=1", ""},
+	} {
+		flows = append(flows, &proxy.Flow{Method: r.method, Scheme: "https", Host: r.host, Path: r.path, URL: "https://" + r.host + r.path,
+			StatusCode: r.status, Highlight: r.by, Request: proxy.Message{Headers: http.Header{"Cookie": {r.cookie}}}})
+	}
+	st := newSpiderStart(flows, func(a string) bool { return strings.HasSuffix(a, "shop.example:443") })
+
+	if got, want := strings.Join(st.roots, " "), "https://api.shop.example:443/ https://shop.example:443/"; got != want {
+		t.Errorf("roots = %s, want %s", got, want)
+	}
+	var captured []string
+	for _, f := range st.captured {
+		captured = append(captured, f.Path)
+	}
+	// Not /account, which may answer now, nor /busy, nor what wasn't a GET.
+	if got, want := strings.Join(captured, " "), "/v1 /probed /found /missing /catalog"; got != want {
+		t.Errorf("captured = %s, want %s", got, want)
+	}
+	for host, want := range map[string]string{
+		"SHOP.example:443":     "sid=new", // the latest the user's browser sent
+		"api.shop.example:443": "key=ai",  // there is nothing else
+		"other.example:443":    "",        // not a target
+	} {
+		if got := st.headersFor(host).Get("Cookie"); got != want {
+			t.Errorf("the cookie for %s = %q, want %q", host, got, want)
 		}
-		return &proxy.Flow{Method: method, Scheme: "https", Host: host, Path: path, URL: "https://" + host + path,
-			StatusCode: status, Highlight: mark, Request: proxy.Message{Headers: req}, Response: proxy.Message{Headers: resp}}
-	}
-	flows := []*proxy.Flow{
-		flow("GET", "shop.example:443", "/catalog", 200, html, "sid=old", ""),
-		flow("GET", "shop.example:443", "/api/items", 200, js, "sid=old", ""),             // not a page
-		flow("POST", "shop.example:443", "/cart", 200, html, "sid=new", ""),               // not fetched with GET
-		flow("GET", "shop.example:443", "/missing", 404, html, "sid=new", ""),             // no links worth following
-		flow("GET", "shop.example:443", "/spider-found", 200, html, "", spider.Highlight), // headers stay the operator's
-		flow("GET", "other.example:443", "/", 200, html, "x=1", ""),                       // not a target
-	}
-	seeds, headers := spiderSeeds(flows, func(a string) bool { return a == "shop.example:443" })
-	want := []string{"https://shop.example:443/", "https://shop.example:443/catalog", "https://shop.example:443/spider-found"}
-	if strings.Join(seeds, " ") != strings.Join(want, " ") {
-		t.Fatalf("seeds = %v, want %v", seeds, want)
-	}
-	if got := headers["shop.example:443"].Get("Cookie"); got != "sid=new" {
-		t.Fatalf("cookie = %q, want the operator's latest (sid=new)", got)
-	}
-	if _, ok := headers["other.example:443"]; ok {
-		t.Fatal("no headers for hosts that aren't targets")
 	}
 }

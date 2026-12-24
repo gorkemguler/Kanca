@@ -64,7 +64,6 @@ body {
 .brand-mark {
   flex-shrink: 0;
 }
-.topbar button,
 .topbar .status-text {
   white-space: nowrap;
 }
@@ -111,10 +110,13 @@ body {
 }
 .tab {
   padding: 8px 16px;
-  cursor: pointer;
+  white-space: nowrap;
+  font-size: 13px;
   color: var(--text-dim);
+  background: none;
+  border: none;
   border-bottom: 2px solid transparent;
-  user-select: none;
+  border-radius: 0;
 }
 .tab:hover {
   color: var(--text);
@@ -139,13 +141,27 @@ body {
   font-size: 11px;
   font-weight: 700;
 }
+.tab .badge.quiet {
+  background: none;
+  color: var(--accent);
+  border: 1px solid var(--accent-dim);
+}
 
 /* ---- generic ---- */
-.content {
+[hidden] {
+  display: none !important;
+}
+.content,
+.view {
   flex: 1;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+:focus-visible {
+  outline: 1px solid var(--accent-2);
+  outline-offset: -1px;
 }
 button {
   background: var(--bg-elev-2);
@@ -155,6 +171,7 @@ button {
   padding: 5px 12px;
   cursor: pointer;
   font-size: 12px;
+  white-space: nowrap;
 }
 button:hover:not(:disabled) {
   border-color: var(--accent);
@@ -217,43 +234,71 @@ select:focus {
   flex: 1;
 }
 
-/* ---- history table ---- */
-.hist-table {
+/* ---- long tables ---- */
+.vtable table {
   width: 100%;
-  border-collapse: collapse;
+  table-layout: fixed;
+  /* Rows have to be exactly as high as VirtualTable thinks. */
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 12px;
 }
-.hist-table th {
+.vtable th {
   position: sticky;
   top: 0;
-  background: var(--bg-elev-2);
-  text-align: left;
-  padding: 6px 8px;
-  color: var(--text-dim);
-  font-weight: 600;
-  border-bottom: 1px solid var(--border);
   z-index: 1;
+  padding: 6px 8px;
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  color: var(--text-dim);
+  background: var(--bg-elev-2);
+  border-bottom: 1px solid var(--border);
 }
-.hist-table td {
-  padding: 4px 8px;
-  border-bottom: 1px solid var(--bg-elev);
+.vtable th button {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+}
+.vtable th button:hover {
+  color: var(--text);
+}
+.vtable td {
+  height: 25px;
+  padding: 0 8px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 340px;
+  border-bottom: 1px solid var(--bg-elev);
 }
-.hist-table tr {
+.vtable .gap td {
+  padding: 0;
+  border: none;
+}
+.vtable tbody tr:not(.gap) {
   cursor: pointer;
 }
-.hist-table tr:hover {
+.vtable tbody tr:not(.gap):hover {
   background: var(--bg-elev);
 }
-.hist-table tr.sel {
+.vtable tbody tr.sel {
   background: #2a2f3d;
 }
-.hist-table tr:focus {
-  outline: 1px solid var(--accent-2);
-  outline-offset: -1px;
+.color-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-left: 6px;
+  border-radius: 5px;
+}
+.ws-out {
+  color: var(--accent);
+}
+.ws-in {
+  color: var(--accent-2);
 }
 .diff-add {
   background: rgba(76, 175, 114, 0.15);
@@ -286,7 +331,8 @@ select:focus {
   overflow: hidden;
 }
 .msg-head {
-  padding: 5px 10px;
+  min-height: 27px;
+  padding: 3px 10px;
   background: var(--bg-elev-2);
   border-bottom: 1px solid var(--border);
   color: var(--text-dim);
@@ -294,6 +340,32 @@ select:focus {
   text-transform: uppercase;
   letter-spacing: 0.5px;
   flex-shrink: 0;
+}
+.msg-head .grow {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-head label,
+.msg-head button {
+  flex-shrink: 0;
+}
+.msg-head label,
+.msg-head button,
+.msg-head .mono {
+  text-transform: none;
+  letter-spacing: 0;
+}
+.msg-head label {
+  gap: 4px;
+  cursor: pointer;
+}
+.msg-head input {
+  margin: 0;
+}
+.msg-head button {
+  padding: 1px 8px;
+  font-size: 11px;
 }
 .msg textarea,
 .msg pre {
@@ -306,7 +378,8 @@ select:focus {
   font-size: 12px;
   line-height: 1.5;
   padding: 10px;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   overflow: auto;
   color: var(--text);
   background: var(--bg);
@@ -329,6 +402,25 @@ select:focus {
 }
 .grow {
   flex: 1;
+}
+/* One line, cut off if there isn't enough room. */
+.cut {
+  min-width: 100px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* A line of its own in a toolbar that wraps. */
+.wrap > .line {
+  flex: 1 0 100%;
+}
+/* A message below a table. */
+.detail {
+  flex: 0 0 45%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--border);
 }
 .pad {
   padding: 12px;
@@ -357,6 +449,11 @@ label.field {
   border-radius: 10px;
   border: 1px solid var(--border);
   color: var(--text-dim);
+  white-space: nowrap;
+}
+.pill.warn {
+  color: var(--warn);
+  border-color: var(--warn);
 }
 .matched {
   color: var(--accent);
@@ -372,6 +469,22 @@ label.field {
   text-align: left;
   padding: 4px 8px;
   border-bottom: 1px solid var(--bg-elev);
+}
+.results-table .cut {
+  max-width: 200px;
+}
+.results-table .page .cut {
+  max-width: 60vw;
+}
+.results-table .page td:first-child {
+  padding-left: 24px;
+}
+/* Shows or hides the lines that belong to one. */
+.fold {
+  padding: 2px 6px;
+  color: var(--accent-2);
+  background: none;
+  border-color: transparent;
 }
 .results-table th {
   position: sticky;
@@ -437,18 +550,82 @@ textarea.payloads {
   overflow-x: auto;
 }
 .rep-tab {
-  padding: 6px 12px;
+  display: flex;
   background: var(--bg-elev-2);
   border: 1px solid var(--border);
   border-bottom: none;
   border-radius: 4px 4px 0 0;
-  cursor: pointer;
   white-space: nowrap;
+}
+.rep-tab button {
+  padding: 6px 10px;
   color: var(--text-dim);
+  background: none;
+  border: none;
+}
+.rep-tab button + button {
+  padding-left: 2px;
+}
+.rep-tab button:hover,
+.rep-tab.active button {
+  color: var(--text);
 }
 .rep-tab.active {
-  color: var(--text);
   border-color: var(--accent);
+}
+.stepper {
+  gap: 4px;
+}
+.stepper button {
+  padding: 5px 7px;
+}
+
+/* ---- intercept ---- */
+.held {
+  flex: 0 0 260px;
+}
+.held button {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: none;
+  border: none;
+  border-bottom: 1px solid var(--bg-elev);
+  border-radius: 0;
+}
+.held button:hover {
+  background: var(--bg-elev);
+}
+.held button.sel {
+  background: #2a2f3d;
+}
+
+/* ---- one request ---- */
+.refused {
+  max-width: 640px;
+  line-height: 1.6;
+}
+.refused h3,
+.refused p {
+  margin: 0;
+}
+.poc {
+  flex: 0 0 45%;
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border);
+}
+.poc p {
+  margin: 6px 12px 0;
+}
+.poc textarea {
+  flex: 1;
+  margin: 8px;
+  resize: none;
 }
 
 a {
@@ -469,7 +646,7 @@ a {
   line-height: 16px;
   vertical-align: 1px;
 }
-td > .ai-tag:first-child {
+.results-table td > .ai-tag:first-child {
   margin-left: 0;
 }
 .ai-switch {
@@ -620,26 +797,78 @@ details[open] summary {
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
-.row.wrap {
+.scanner-targets p {
+  margin: 0;
+}
+.wrap {
   flex-wrap: wrap;
 }
-.target-chip {
+
+/* A host or saved filter, with a button to remove it. */
+.chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
   padding: 1px 2px 1px 9px;
   border: 1px solid var(--accent-dim);
   border-radius: 12px;
   background: rgba(232, 121, 43, 0.1);
 }
-.target-chip button {
-  border: none;
-  background: none;
+.chip button {
   padding: 0 6px;
-  color: var(--text-dim);
   line-height: 1.2;
-}
-.target-chip button:hover:not(:disabled) {
-  color: var(--err);
   background: none;
+  border: none;
+}
+.chip button:first-child {
+  padding-left: 0;
+}
+.chip button:last-child {
+  color: var(--text-dim);
+}
+.chip button:last-child:hover {
+  color: var(--err);
+}
+
+/* ---- dialogs and messages ---- */
+.dialog {
+  width: min(460px, 90vw);
+  padding: 16px 18px;
+  background: var(--bg-elev);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  line-height: 1.55;
+}
+.dialog::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+}
+.dialog p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dialog .row {
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.toasts {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(460px, 90vw);
+  pointer-events: none;
+}
+.toast {
+  padding: 8px 12px;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--ok);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+.toast.failed {
+  border-left-color: var(--err);
 }

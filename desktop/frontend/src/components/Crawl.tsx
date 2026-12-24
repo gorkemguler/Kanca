@@ -1,9 +1,7 @@
-import { useEffect, useState } from "react";
-import { api, hostOf, isNotTarget, on, SpiderDone, SpiderProgress } from "../lib/api";
-
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
-}
+import { api, hostOf } from "../lib/api";
+import { crawl } from "../lib/runs";
+import { onTarget } from "../lib/targets";
+import { errText, plural } from "../lib/text";
 
 /** What a crawl covers: one site, or every target when host is "". */
 function crawlLabel(host: string): string {
@@ -17,53 +15,16 @@ function crawlLabel(host: string): string {
  */
 export async function startCrawl(host: string): Promise<string> {
   try {
-    await api.startSpider(host);
+    await onTarget(host, "crawl", () => api.startSpider(host));
     return "";
   } catch (e) {
-    if (!host || !isNotTarget(e)) return String((e as any)?.message ?? e);
+    return errText(e);
   }
-  const name = hostOf(host);
-  if (
-    !confirm(
-      `${name} isn't one of your targets, and Kanca only crawls targets.\n\nAdd ${name} as a target and crawl it? Only do this for sites you're allowed to test.`
-    )
-  ) {
-    return "";
-  }
-  try {
-    await api.addTarget(name);
-    await api.startSpider(host);
-    return "";
-  } catch (e) {
-    return String((e as any)?.message ?? e);
-  }
-}
-
-/** useSpider follows the running crawl, if any. */
-export function useSpider() {
-  const [progress, setProgress] = useState<SpiderProgress | null>(null);
-  const [done, setDone] = useState<SpiderDone | null>(null);
-  useEffect(() => {
-    // A crawl started earlier keeps running while other tabs are open.
-    api.spiderStatus().then((p) => p && setProgress(p)).catch(() => {});
-    const offs = [
-      on("spider:progress", (p: SpiderProgress) => {
-        setDone(null);
-        setProgress(p);
-      }),
-      on("spider:done", (d: SpiderDone) => {
-        setProgress(null);
-        setDone(d);
-      }),
-    ];
-    return () => offs.forEach((off) => off());
-  }, []);
-  return { progress, done, clearDone: () => setDone(null) };
 }
 
 /** CrawlStatusBar shows a running crawl's progress, then its result. */
 export function CrawlStatusBar() {
-  const { progress, done, clearDone } = useSpider();
+  const { progress, done } = crawl.use();
   if (progress) {
     return (
       <div className="scan-status">
@@ -83,20 +44,44 @@ export function CrawlStatusBar() {
     );
   }
   if (!done) return null;
+  const skipped = done.skipped ?? [];
+  const visited = done.pages - done.left;
   return (
     <div className="scan-status">
-      <span className="grow">
+      <div className="grow">
         {done.stopped ? "Stopped" : "Finished"} crawling <b>{crawlLabel(done.host)}</b>:{" "}
-        {plural(done.fetched, "request")}, {plural(done.pages, "page")} found. They're in
-        Proxy History (tagged <i>Spider</i>) and the site map, ready to scan.
-        {done.capped && (
-          <span className="dim"> Stopped at the {done.max}-request cap; crawl again to go further.</span>
+        {plural(done.fetched, "request")},{" "}
+        {done.pages > 0 ? plural(done.pages, "new page") : "no new pages"} found.
+        {visited > 0 && (
+          <>
+            {" "}
+            {done.left > 0 ? `${visited.toLocaleString("en")} of them` : visited === 1 ? "It" : "They"}{" "}
+            {visited === 1 ? "is" : "are"} in Proxy History (tagged <i>Spider</i>) and the site
+            map, ready to scan.
+          </>
+        )}
+        {done.left > 0 && (
+          <>
+            {" "}
+            <b>{plural(done.left, "page")}</b> {done.left === 1 ? "is" : "are"} still to be visited
+            {done.capped && <>, as a crawl sends at most {done.max} requests</>}: crawl again to
+            go on.
+          </>
         )}
         {done.errors > 0 && (
           <span className="err-text"> {plural(done.errors, "request")} failed.</span>
         )}
-      </span>
-      <button onClick={clearDone}>Dismiss</button>
+        {skipped.length > 0 && (
+          <details>
+            <summary className="dim">
+              {plural(skipped.length, "link")} not followed: they look like they log out or change
+              something
+            </summary>
+            <pre className="code-box">{skipped.join("\n")}</pre>
+          </details>
+        )}
+      </div>
+      <button onClick={crawl.dismiss}>Dismiss</button>
     </div>
   );
 }

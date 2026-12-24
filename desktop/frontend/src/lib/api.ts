@@ -27,6 +27,37 @@ export interface Entry {
   comment?: string;
   highlight?: string;
   error?: string;
+  /** the response hasn't arrived completely yet. */
+  inProgress?: boolean;
+}
+
+export interface HistoryFilter {
+  text: string;
+  searchBodies: boolean;
+  methods: string[];
+  hideStatus: number[];
+  onlyTargets: boolean;
+}
+
+/** Requests that match a filter, newest first. */
+export interface HistoryPage {
+  entries: Entry[];
+  /** all captured requests, whether they match or not. */
+  total: number;
+  /** those dropped to make room for newer ones. */
+  evicted: number;
+}
+
+/** IDs of the requests that are new or have changed, and of those dropped. */
+export interface HistoryChange {
+  changed: number[];
+  dropped: number[];
+}
+
+export interface SessionInfo {
+  requests: number;
+  /** requests captured since the session was last saved. */
+  unsaved: number;
 }
 
 export interface FlowView {
@@ -41,20 +72,45 @@ export interface FlowView {
   error?: string;
   reqHeaders: Record<string, string>;
   respHeaders: Record<string, string>;
+  /** text to edit and send again; a blank line ends the headers. */
   requestRaw: string;
+  /** text to read only. */
   responseRaw: string;
   respLength: number;
   mime: string;
   respEncoding?: string;
+  inProgress?: boolean;
+  /** only the beginning of a very large body was kept. */
+  reqTruncated?: boolean;
+  respTruncated?: boolean;
+  /** the user's note and colour, or the mark of the tool that sent it. */
+  comment?: string;
+  highlight?: string;
 }
 
-export interface HeldView {
+export interface InterceptOptions {
+  enabled: boolean;
+  responses: boolean;
+  onlyTargets: boolean;
+}
+
+/** A message that waits for a decision. */
+export interface HeldItem {
   id: number;
   direction: "request" | "response";
-  host: string;
   method: string;
+  host: string;
   url: string;
+  length: number;
+}
+
+export interface HeldView extends HeldItem {
   raw: string;
+}
+
+export interface InterceptState extends InterceptOptions {
+  /** first come first. */
+  held: HeldItem[];
 }
 
 export interface RepeaterTab {
@@ -63,6 +119,15 @@ export interface RepeaterTab {
   scheme: string;
   host: string;
   raw: string;
+  /** how many exchanges repeaterExchange can return. */
+  sent: number;
+}
+
+export interface RepeaterResult {
+  flow: FlowView;
+  /** the request as it was sent, with the length corrected. */
+  raw: string;
+  sent: number;
 }
 
 export type AttackType =
@@ -105,6 +170,8 @@ export interface IntruderConfig {
   extractGrep: string;
   threads: number;
   delayMs: number;
+  /** leave Content-Length alone instead of matching it to the body. */
+  keepLength: boolean;
 }
 
 export interface IntruderPreview {
@@ -136,9 +203,13 @@ export interface SiteScanPlan {
   host: string;
   safe: number;
   unsafe: number;
+  /** requests left out as others differ from them only in an ID in the path. */
+  alike: number;
 }
 
 export interface SiteScanProgress {
+  /** counts crawls and site scans. */
+  run: number;
   host: string;
   done: number;
   total: number;
@@ -147,6 +218,7 @@ export interface SiteScanProgress {
 }
 
 export interface SiteScanDone {
+  run: number;
   host: string;
   scanned: number;
   found: number;
@@ -201,6 +273,7 @@ export interface Finding {
 }
 
 export interface SpiderProgress {
+  run: number;
   host: string;
   fetched: number;
   queued: number;
@@ -209,14 +282,25 @@ export interface SpiderProgress {
 }
 
 export interface SpiderDone {
+  run: number;
   host: string;
   fetched: number;
+  /** pages found that weren't captured before, and those not visited yet. */
   pages: number;
+  left: number;
   errors: number;
   stopped: boolean;
   /** the request cap ran out with pages still to visit. */
   capped: boolean;
   max: number;
+  /** links left alone because they look like they log out or change something. */
+  skipped: string[] | null;
+}
+
+/** message is empty when the scan ran to its end. */
+export interface ActiveScanDone {
+  flowId: number;
+  message: string;
 }
 
 export interface MobileSetup {
@@ -277,15 +361,16 @@ export interface IntruderResult {
   error?: string;
 }
 
-export interface WSFrameView {
-  direction: "client->server" | "server->client";
-  opcode: string;
-  final: boolean;
-  masked: boolean;
-  length: number;
-  text: string;
-  isText: boolean;
-  at: string;
+/** run is the number startIntruder was given. */
+export interface IntruderResults {
+  run: number;
+  results: IntruderResult[];
+}
+
+export interface IntruderDone {
+  run: number;
+  sent: number;
+  stopped: boolean;
 }
 
 export interface WSSession {
@@ -295,7 +380,35 @@ export interface WSSession {
   open: boolean;
   openedAt: string;
   closedAt?: string;
-  frames: WSFrameView[] | null;
+  /** all frames so far, including the dropped ones that aren't kept any more. */
+  frames: number;
+  dropped: number;
+}
+
+export interface WSFrameView {
+  /** numbers the frames of a connection from 1. */
+  seq: number;
+  direction: "client->server" | "server->client";
+  opcode: string;
+  final: boolean;
+  masked: boolean;
+  length: number;
+  /** the beginning of the payload, on one line. */
+  preview: string;
+  at: string;
+}
+
+export interface WSFrames {
+  session: WSSession;
+  frames: WSFrameView[];
+}
+
+export interface WSPayload {
+  /** the payload as text, or as a hex dump. */
+  text: string;
+  hex: boolean;
+  /** how many bytes of the payload text covers. */
+  shown: number;
 }
 
 export interface DiffLine {
@@ -312,6 +425,8 @@ export interface DiffResult {
 
 export interface SiteMapNode {
   name: string;
+  /** of a host, at the root. */
+  scheme?: string;
   path: string;
   url?: string;
   method?: string;
@@ -336,23 +451,22 @@ interface WailsBackend {
   GetScope(): Promise<ScopeConfig>;
   SetScope(cfg: ScopeConfig): Promise<void>;
   AddTarget(host: string): Promise<ScopeConfig>;
+  GetPassthrough(): Promise<string[]>;
+  SetPassthrough(hosts: string[]): Promise<string[]>;
   PlanSiteScan(host: string, opts: SiteScanOptions): Promise<SiteScanPlan>;
   ScanSite(host: string, opts: SiteScanOptions): Promise<void>;
   StopSiteScan(): Promise<void>;
   SiteScanStatus(): Promise<SiteScanProgress | null>;
-  ListHistory(
-    text: string,
-    methods: string[],
-    searchBodies: boolean,
-    hideStatus: number[]
-  ): Promise<Entry[]>;
+  GetSession(): Promise<SessionInfo>;
+  ListHistory(filter: HistoryFilter): Promise<HistoryPage>;
+  HistoryEntries(ids: number[], filter: HistoryFilter): Promise<HistoryPage>;
   ClearHistory(): Promise<void>;
   AnnotateFlow(id: number, comment: string, highlight: string): Promise<void>;
   GetFlow(id: number): Promise<FlowView>;
   GetRules(): Promise<Rule[]>;
   SetRules(rules: Rule[]): Promise<void>;
   GetFindings(): Promise<Finding[]>;
-  SetFindingStatus(id: number, status: FindingStatus): Promise<void>;
+  SetFindingStatus(ids: number[], status: FindingStatus): Promise<void>;
   ClearFindings(): Promise<void>;
   ActiveScan(flowId: number, aggressive: boolean, plus: boolean): Promise<void>;
   StopActiveScan(flowId: number): Promise<void>;
@@ -365,26 +479,39 @@ interface WailsBackend {
   GetWordlist(name: string): Promise<string[]>;
   SaveWordlist(name: string, lines: string[]): Promise<Wordlist[]>;
   DeleteWordlist(name: string): Promise<Wordlist[]>;
-  ExportHAR(): Promise<void>;
-  SaveProject(): Promise<void>;
-  LoadProject(): Promise<void>;
+  ExportHAR(): Promise<string>;
+  SaveProject(): Promise<string>;
+  LoadProject(): Promise<string>;
+  ImportHAR(): Promise<number>;
   GetWSSessions(): Promise<WSSession[]>;
+  GetWSFrames(id: number, after: number): Promise<WSFrames>;
+  GetWSFrame(id: number, seq: number): Promise<WSPayload>;
   ClearWSSessions(): Promise<void>;
-  ImportHAR(): Promise<void>;
   GetSiteMap(): Promise<SiteMapNode[]>;
   DiffText(before: string, after: string): Promise<DiffResult>;
-  SetIntercept(enabled: boolean): Promise<void>;
-  SetInterceptResponses(enabled: boolean): Promise<void>;
+  GetIntercept(): Promise<InterceptState>;
+  SetIntercept(opts: InterceptOptions): Promise<InterceptState>;
+  GetHeld(id: number): Promise<HeldView>;
   ForwardHeld(id: number, raw: string): Promise<void>;
   DropHeld(id: number): Promise<void>;
   ForwardAll(): Promise<void>;
+  RepeaterTabs(): Promise<RepeaterTab[]>;
   RepeaterFromFlow(id: number): Promise<RepeaterTab>;
   RepeaterNewTab(scheme: string, host: string, raw: string): Promise<RepeaterTab>;
-  RepeaterUpdate(id: number, scheme: string, host: string, raw: string): Promise<boolean>;
-  RepeaterSend(id: number): Promise<FlowView>;
+  RepeaterUpdate(id: number, scheme: string, host: string, raw: string): Promise<void>;
+  RepeaterSend(
+    id: number,
+    scheme: string,
+    host: string,
+    raw: string,
+    fixLength: boolean
+  ): Promise<RepeaterResult>;
+  RepeaterCancel(id: number): Promise<void>;
+  RepeaterExchange(id: number, index: number): Promise<FlowView>;
   RepeaterClose(id: number): Promise<void>;
   PreviewIntruder(cfg: IntruderConfig): Promise<IntruderPreview>;
-  StartIntruder(cfg: IntruderConfig): Promise<void>;
+  StartIntruder(run: number, cfg: IntruderConfig): Promise<void>;
+  IntruderExchange(run: number, index: number): Promise<FlowView>;
   PauseIntruder(paused: boolean): Promise<void>;
   StopIntruder(): Promise<void>;
   DecodeJWT(token: string): Promise<JwtToken>;
@@ -429,6 +556,11 @@ function backend(): WailsBackend {
   return b;
 }
 
+/** Go writes an empty list as null. */
+function withEntries(page: HistoryPage): HistoryPage {
+  return { ...page, entries: page.entries ?? [] };
+}
+
 export const api = {
   getStatus: () => backend().GetStatus(),
   startProxy: (addr: string) => backend().StartProxy(addr),
@@ -443,14 +575,18 @@ export const api = {
   getScope: () => backend().GetScope(),
   setScope: (cfg: ScopeConfig) => backend().SetScope(cfg),
   addTarget: (host: string) => backend().AddTarget(host),
+  getPassthrough: () => backend().GetPassthrough(),
+  setPassthrough: (hosts: string[]) => backend().SetPassthrough(hosts),
   planSiteScan: (host: string, opts: SiteScanOptions) =>
     backend().PlanSiteScan(host, opts),
   scanSite: (host: string, opts: SiteScanOptions) =>
     backend().ScanSite(host, opts),
   stopSiteScan: () => backend().StopSiteScan(),
   siteScanStatus: () => backend().SiteScanStatus(),
-  listHistory: (text: string, methods: string[], searchBodies: boolean, hideStatus: number[]) =>
-    backend().ListHistory(text, methods, searchBodies, hideStatus),
+  getSession: () => backend().GetSession(),
+  listHistory: (filter: HistoryFilter) => backend().ListHistory(filter).then(withEntries),
+  historyEntries: (ids: number[], filter: HistoryFilter) =>
+    backend().HistoryEntries(ids, filter).then(withEntries),
   clearHistory: () => backend().ClearHistory(),
   annotateFlow: (id: number, comment: string, highlight: string) =>
     backend().AnnotateFlow(id, comment, highlight),
@@ -458,8 +594,8 @@ export const api = {
   getRules: () => backend().GetRules(),
   setRules: (rules: Rule[]) => backend().SetRules(rules),
   getFindings: () => backend().GetFindings(),
-  setFindingStatus: (id: number, status: FindingStatus) =>
-    backend().SetFindingStatus(id, status),
+  setFindingStatus: (ids: number[], status: FindingStatus) =>
+    backend().SetFindingStatus(ids, status),
   clearFindings: () => backend().ClearFindings(),
   activeScan: (flowId: number, aggressive: boolean, plus: boolean) =>
     backend().ActiveScan(flowId, aggressive, plus),
@@ -474,28 +610,38 @@ export const api = {
   saveWordlist: (name: string, lines: string[]) =>
     backend().SaveWordlist(name, lines),
   deleteWordlist: (name: string) => backend().DeleteWordlist(name),
+  // These ask for a file and return its path, or "" if the user cancelled.
   exportHAR: () => backend().ExportHAR(),
   saveProject: () => backend().SaveProject(),
   loadProject: () => backend().LoadProject(),
-  getWSSessions: () => backend().GetWSSessions(),
-  clearWSSessions: () => backend().ClearWSSessions(),
+  /** returns the number of requests, 0 if the user cancelled. */
   importHAR: () => backend().ImportHAR(),
+  getWSSessions: () => backend().GetWSSessions(),
+  getWSFrames: (id: number, after: number) => backend().GetWSFrames(id, after),
+  getWSFrame: (id: number, seq: number) => backend().GetWSFrame(id, seq),
+  clearWSSessions: () => backend().ClearWSSessions(),
   getSiteMap: () => backend().GetSiteMap(),
   diffText: (before: string, after: string) => backend().DiffText(before, after),
-  setIntercept: (on: boolean) => backend().SetIntercept(on),
-  setInterceptResponses: (on: boolean) => backend().SetInterceptResponses(on),
+  getIntercept: () => backend().GetIntercept(),
+  setIntercept: (opts: InterceptOptions) => backend().SetIntercept(opts),
+  getHeld: (id: number) => backend().GetHeld(id),
   forwardHeld: (id: number, raw: string) => backend().ForwardHeld(id, raw),
   dropHeld: (id: number) => backend().DropHeld(id),
   forwardAll: () => backend().ForwardAll(),
+  repeaterTabs: () => backend().RepeaterTabs(),
   repeaterFromFlow: (id: number) => backend().RepeaterFromFlow(id),
   repeaterNewTab: (scheme: string, host: string, raw: string) =>
     backend().RepeaterNewTab(scheme, host, raw),
   repeaterUpdate: (id: number, scheme: string, host: string, raw: string) =>
     backend().RepeaterUpdate(id, scheme, host, raw),
-  repeaterSend: (id: number) => backend().RepeaterSend(id),
+  repeaterSend: (id: number, scheme: string, host: string, raw: string, fixLength: boolean) =>
+    backend().RepeaterSend(id, scheme, host, raw, fixLength),
+  repeaterCancel: (id: number) => backend().RepeaterCancel(id),
+  repeaterExchange: (id: number, index: number) => backend().RepeaterExchange(id, index),
   repeaterClose: (id: number) => backend().RepeaterClose(id),
   previewIntruder: (cfg: IntruderConfig) => backend().PreviewIntruder(cfg),
-  startIntruder: (cfg: IntruderConfig) => backend().StartIntruder(cfg),
+  startIntruder: (run: number, cfg: IntruderConfig) => backend().StartIntruder(run, cfg),
+  intruderExchange: (run: number, index: number) => backend().IntruderExchange(run, index),
   pauseIntruder: (paused: boolean) => backend().PauseIntruder(paused),
   stopIntruder: () => backend().StopIntruder(),
   decodeJWT: (token: string) => backend().DecodeJWT(token),
@@ -514,8 +660,31 @@ export const api = {
   addToClaudeDesktop: () => backend().AddToClaudeDesktop(),
 };
 
-/** on subscribes to a Wails runtime event and returns an unsubscribe fn. */
-export function on(event: string, cb: (...data: any[]) => void): () => void {
+/** The events the backend sends, and what they carry. */
+export interface Events {
+  "proxy:status": ProxyStatus;
+  "trust:status": TrustStatus;
+  "scope:changed": ScopeConfig;
+  "passthrough:changed": string[];
+  "history:changed": HistoryChange;
+  /** the history was cleared, replaced or imported to: load all of it again. */
+  "history:reset": null;
+  "project:loaded": null;
+  "intercept:changed": null;
+  "scanner:findings": Finding[];
+  "activescan:done": ActiveScanDone;
+  "sitescan:progress": SiteScanProgress;
+  "sitescan:done": SiteScanDone;
+  "spider:progress": SpiderProgress;
+  "spider:done": SpiderDone;
+  "intruder:results": IntruderResults;
+  "intruder:done": IntruderDone;
+  "ws:changed": number[];
+  "mcp:activity": MCPActivity;
+}
+
+/** on subscribes to a backend event and returns an unsubscribe fn. */
+export function on<E extends keyof Events>(event: E, cb: (data: Events[E]) => void): () => void {
   if (!window.runtime) return () => {};
   return window.runtime.EventsOn(event, cb);
 }
@@ -556,10 +725,13 @@ export function hostOf(authority: string): string {
 }
 
 /** matchesTarget mirrors Kanca's target rules: exact host, parent domain
- * ("example.com" covers "api.example.com"), or "*.example.com" for subdomains. */
+ * ("example.com" covers "api.example.com"), or "*.example.com" for subdomains.
+ * A name without a dot covers only itself. */
 export function matchesTarget(host: string, targets: string[]): boolean {
   const h = host.toLowerCase();
   return targets.some((t) =>
-    t.startsWith("*.") ? h.endsWith(t.slice(1)) : h === t || h.endsWith("." + t)
+    t.startsWith("*.")
+      ? h.endsWith(t.slice(1))
+      : h === t || (t.includes(".") && h.endsWith("." + t))
   );
 }

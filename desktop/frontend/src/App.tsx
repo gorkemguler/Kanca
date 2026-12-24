@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, on, FlowView, MCPStatus, ProxyStatus, TrustStatus } from "./lib/api";
+import { api, on, MCPStatus, ProxyStatus, TrustStatus } from "./lib/api";
+import { choose, Dialogs, notify, showError } from "./lib/dialog";
+import { intercept, loadIntercept } from "./lib/intercept";
+import { useRefresh } from "./lib/refresh";
+import { loadTabs, openTab, saveEdits } from "./lib/repeater";
+import { useStore } from "./lib/store";
+import { errText, plural } from "./lib/text";
+import ErrorBoundary from "./components/ErrorBoundary";
 import HistoryView from "./components/HistoryView";
 import ComparerView from "./components/ComparerView";
 import JwtView from "./components/JwtView";
 import InterceptView from "./components/InterceptView";
-import RepeaterView from "./components/RepeaterView";
+import RepeaterView, { Seed } from "./components/RepeaterView";
 import IntruderView from "./components/IntruderView";
 import RulesView from "./components/RulesView";
 import ScannerView from "./components/ScannerView";
@@ -27,106 +34,220 @@ type TabKey =
   | "ai"
   | "settings";
 
+const TABS: { key: TabKey; label: string }[] = [
+  { key: "history", label: "Proxy History" },
+  { key: "sitemap", label: "Site Map" },
+  { key: "intercept", label: "Intercept" },
+  { key: "repeater", label: "Repeater" },
+  { key: "comparer", label: "Comparer" },
+  { key: "jwt", label: "JWT" },
+  { key: "intruder", label: "Intruder" },
+  { key: "rules", label: "Match/Replace" },
+  { key: "findings", label: "Scanner" },
+  { key: "websocket", label: "WebSocket" },
+  { key: "ai", label: "AI Assistant" },
+  { key: "settings", label: "CA / Settings" },
+];
+
+/** InterceptBadge says that messages wait for a decision, whatever tab is open. */
+function InterceptBadge() {
+  const { enabled, held } = useStore(intercept);
+  if (held.length > 0) return <span className="badge">{held.length}</span>;
+  return enabled ? <span className="badge quiet">on</span> : null;
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabKey>("history");
+  // Views stay once they were opened, or they would forget what was entered.
+  const [opened, setOpened] = useState<TabKey[]>(["history"]);
+  const open = useCallback((key: TabKey) => {
+    setTab(key);
+    setOpened((keys) => (keys.includes(key) ? keys : [...keys, key]));
+  }, []);
+
   const [status, setStatus] = useState<ProxyStatus>({ running: false, addr: "127.0.0.1:8080" });
   const [addr, setAddr] = useState("127.0.0.1:8080");
-  const [intercepting, setIntercepting] = useState(false);
-  const [queueCount, setQueueCount] = useState(0);
-  const [busy, setBusy] = useState("");
+  const [busy, setBusy] = useState(false);
   const [ai, setAi] = useState<MCPStatus | null>(null);
   const [trust, setTrust] = useState<TrustStatus | null>(null);
   const [trustBusy, setTrustBusy] = useState(false);
   const [trustErr, setTrustErr] = useState("");
   const [trustLater, setTrustLater] = useState(false);
 
-  // Cross-tab hand-offs from History / Findings.
-  const [repeaterQueue, setRepeaterQueue] = useState<number[]>([]);
-  const [intruderSeed, setIntruderSeed] = useState<FlowView | null>(null);
+  // Hand-offs from one tab to another.
+  const [intruderSeed, setIntruderSeed] = useState<Seed | null>(null);
   const [focusFlow, setFocusFlow] = useState<number | null>(null);
 
+  const refreshIntercept = useRefresh(loadIntercept, true, 50);
+
   useEffect(() => {
-    api.getMCPStatus().then(setAi).catch(() => {});
-    api.getTrustStatus().then(setTrust).catch(() => {});
-    // Installing or removing the certificate in CA / Settings updates the banner.
-    return on("trust:status", (t: TrustStatus) => setTrust(t));
-  }, []);
+    const showStatus = (s: ProxyStatus) => {
+      setStatus(s);
+      setAddr(s.addr);
+    };
+    const failed = (e: unknown) => void showError("Kanca didn't start correctly", e);
+    api.getStatus().then(showStatus).catch(failed);
+    api.getMCPStatus().then(setAi).catch(failed);
+    api.getTrustStatus().then(setTrust).catch(failed);
+    loadTabs().catch(failed);
+    refreshIntercept();
+    const offs = [
+      // The proxy also starts when the Kanca browser is opened.
+      on("proxy:status", showStatus),
+      // The certificate can be installed in CA / Settings too.
+      on("trust:status", setTrust),
+      on("intercept:changed", refreshIntercept),
+      on("project:loaded", () => void loadTabs()),
+    ];
+    return () => offs.forEach((off) => off());
+  }, [refreshIntercept]);
 
   const trustCA = async () => {
     setTrustErr("");
     setTrustBusy(true);
     try {
       setTrust(await api.installCA());
-    } catch (e: any) {
-      setTrustErr(String(e?.message ?? e));
+    } catch (e) {
+      setTrustErr(errText(e));
     } finally {
       setTrustBusy(false);
     }
   };
 
-  useEffect(() => {
-    api.getStatus().then((s) => {
-      setStatus(s);
-      setAddr(s.addr);
-    });
-    // Opening the Kanca browser starts the proxy if it isn't running yet.
-    return on("proxy:status", (s: ProxyStatus) => {
-      setStatus(s);
-      setAddr(s.addr);
-    });
-  }, []);
-
-  const toggleProxy = async () => {
-    if (status.running) {
-      await api.stopProxy();
-      setStatus({ running: false, addr });
-    } else {
-      const s = await api.startProxy(addr);
-      setStatus(s);
-      setAddr(s.addr);
-    }
-  };
-
-  const sendToRepeater = useCallback((flowId: number) => {
-    setRepeaterQueue((q) => [...q, flowId]);
-    setTab("repeater");
-  }, []);
-  const sendToIntruder = useCallback((flow: FlowView) => {
-    setIntruderSeed(flow);
-    setTab("intruder");
-  }, []);
-  const openFlow = useCallback((flowId: number) => {
-    setFocusFlow(flowId);
-    setTab("history");
-  }, []);
-
-  const run = async (label: string, fn: () => Promise<void>) => {
-    setBusy(label);
+  const run = async (what: string, fn: () => Promise<unknown>) => {
+    setBusy(true);
     try {
       await fn();
-    } catch (e: any) {
-      // Surface backend errors without a modal dependency.
-      console.error(e);
-      alert(`${label} failed: ${e?.message ?? e}`);
+    } catch (e) {
+      void showError(`${what} failed`, e);
     } finally {
-      setBusy("");
+      setBusy(false);
     }
   };
 
-  const tabs: { key: TabKey; label: string; badge?: number }[] = [
-    { key: "history", label: "Proxy History" },
-    { key: "sitemap", label: "Site Map" },
-    { key: "intercept", label: "Intercept", badge: queueCount || undefined },
-    { key: "repeater", label: "Repeater" },
-    { key: "comparer", label: "Comparer" },
-    { key: "jwt", label: "JWT" },
-    { key: "intruder", label: "Intruder" },
-    { key: "rules", label: "Match/Replace" },
-    { key: "findings", label: "Scanner" },
-    { key: "websocket", label: "WebSocket" },
-    { key: "ai", label: "AI Assistant" },
-    { key: "settings", label: "CA / Settings" },
-  ];
+  const toggleProxy = () =>
+    status.running
+      ? run("Stopping the proxy", api.stopProxy)
+      : run("Starting the proxy", () => api.startProxy(addr));
+
+  /** save returns whether the session was saved: the user can cancel. */
+  const save = async (): Promise<boolean> => {
+    await saveEdits();
+    const path = await api.saveProject();
+    if (path) notify(`Saved to ${path}`);
+    return path !== "";
+  };
+
+  const openProject = async () => {
+    const { unsaved } = await api.getSession();
+    if (unsaved > 0) {
+      const answer = await choose(
+        "Save this session first?",
+        `Opening a project replaces everything in this session, and ${plural(unsaved, "captured request")} would be lost.`,
+        [
+          { id: "save", label: "Save first…" },
+          { id: "open", label: "Open without saving", danger: true },
+        ]
+      );
+      if (!answer || (answer === "save" && !(await save()))) return;
+    }
+    const path = await api.loadProject();
+    if (path) notify(`Opened ${path}`);
+  };
+
+  const importHAR = async () => {
+    const n = await api.importHAR();
+    if (n > 0) notify(`Added ${plural(n, "request")} to the history.`);
+  };
+
+  const exportHAR = async () => {
+    const path = await api.exportHAR();
+    if (path) notify(`Exported to ${path}`);
+  };
+
+  const flowToRepeater = useCallback(
+    async (flowId: number) => {
+      try {
+        openTab(await api.repeaterFromFlow(flowId));
+        open("repeater");
+      } catch (e) {
+        void showError("The request wasn't opened in the Repeater", e);
+      }
+    },
+    [open]
+  );
+  const toRepeater = useCallback(
+    async ({ scheme, host, requestRaw }: Seed) => {
+      try {
+        openTab(await api.repeaterNewTab(scheme, host, requestRaw));
+        open("repeater");
+      } catch (e) {
+        void showError("The request wasn't opened in the Repeater", e);
+      }
+    },
+    [open]
+  );
+  const toIntruder = useCallback(
+    (seed: Seed) => {
+      setIntruderSeed(seed);
+      open("intruder");
+    },
+    [open]
+  );
+  const openFlow = useCallback(
+    (flowId: number) => {
+      setFocusFlow(flowId);
+      open("history");
+    },
+    [open]
+  );
+  const clearSeed = useCallback(() => setIntruderSeed(null), []);
+  const clearFocus = useCallback(() => setFocusFlow(null), []);
+
+  const view = (key: TabKey, active: boolean) => {
+    switch (key) {
+      case "history":
+        return (
+          <HistoryView
+            active={active}
+            onSendToRepeater={flowToRepeater}
+            onSendToIntruder={toIntruder}
+            focusFlow={focusFlow}
+            clearFocus={clearFocus}
+          />
+        );
+      case "sitemap":
+        return (
+          <SiteMapView
+            active={active}
+            onOpenFindings={() => open("findings")}
+            onOpenFlow={openFlow}
+          />
+        );
+      case "intercept":
+        return <InterceptView running={status.running} />;
+      case "repeater":
+        return <RepeaterView onSendToIntruder={toIntruder} />;
+      case "comparer":
+        return <ComparerView />;
+      case "jwt":
+        return <JwtView />;
+      case "intruder":
+        return (
+          <IntruderView seed={intruderSeed} clearSeed={clearSeed} onOpenInRepeater={toRepeater} />
+        );
+      case "rules":
+        return <RulesView />;
+      case "findings":
+        return <ScannerView active={active} onOpenFlow={openFlow} />;
+      case "websocket":
+        return <WebSocketView active={active} />;
+      case "ai":
+        return <AIView onStatus={setAi} onOpenTargets={() => open("findings")} />;
+      case "settings":
+        return <SettingsView />;
+    }
+  };
 
   return (
     <div className="app">
@@ -174,17 +295,23 @@ export default function App() {
         </span>
         <input
           className="addr-input"
+          title="The address the proxy listens on"
           value={addr}
           disabled={status.running}
           onChange={(e) => setAddr(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && !busy && toggleProxy()}
         />
-        <button className={status.running ? "danger" : "primary"} onClick={toggleProxy}>
+        <button
+          className={status.running ? "danger" : "primary"}
+          disabled={busy}
+          onClick={toggleProxy}
+        >
           {status.running ? "Stop proxy" : "Start proxy"}
         </button>
         <button
-          disabled={!!busy}
+          disabled={busy}
           title="Open Chrome, Edge or Brave in a separate profile that is already routed through Kanca. HTTPS works without installing the certificate."
-          onClick={() => run("Open browser", async () => void (await api.openBrowser()))}
+          onClick={() => run("Opening the browser", api.openBrowser)}
         >
           Open browser
         </button>
@@ -193,22 +320,34 @@ export default function App() {
           <button
             className="ai-on"
             title={`AI assistants can use Kanca (${ai.level === "read" ? "read only" : "read and test"}${ai.mask ? ", secrets masked" : ""})`}
-            onClick={() => setTab("ai")}
+            onClick={() => open("ai")}
           >
             <span className="status-dot on" />
             AI on
           </button>
         )}
-        <button disabled={!!busy} onClick={() => run("Open project", api.loadProject)}>
+        <button
+          disabled={busy}
+          title="Open a saved session"
+          onClick={() => run("Opening the project", openProject)}
+        >
           Open
         </button>
-        <button disabled={!!busy} onClick={() => run("Save project", api.saveProject)}>
+        <button
+          disabled={busy}
+          title="Save the traffic, findings, rules, targets and Repeater tabs to a project file"
+          onClick={() => run("Saving the project", save)}
+        >
           Save
         </button>
-        <button disabled={!!busy} onClick={() => run("Import HAR", api.importHAR)}>
+        <button
+          disabled={busy}
+          title="Add the requests of a HAR file to the history"
+          onClick={() => run("Importing the HAR file", importHAR)}
+        >
           Import HAR
         </button>
-        <button disabled={!!busy} onClick={() => run("Export HAR", api.exportHAR)}>
+        <button disabled={busy} onClick={() => run("Exporting the HAR file", exportHAR)}>
           Export HAR
         </button>
       </div>
@@ -229,53 +368,29 @@ export default function App() {
         </div>
       )}
 
-      <div className="tabs">
-        {tabs.map((t) => (
-          <div
-            key={t.key}
-            className={"tab" + (tab === t.key ? " active" : "")}
-            onClick={() => setTab(t.key)}
+      <div className="tabs" role="tablist">
+        {TABS.map(({ key, label }) => (
+          <button
+            key={key}
+            role="tab"
+            aria-selected={tab === key}
+            className={"tab" + (tab === key ? " active" : "")}
+            onClick={() => open(key)}
           >
-            {t.label}
-            {t.badge ? <span className="badge">{t.badge}</span> : null}
-          </div>
+            {label}
+            {key === "intercept" && <InterceptBadge />}
+          </button>
         ))}
       </div>
 
       <div className="content">
-        {tab === "history" && (
-          <HistoryView
-            onSendToRepeater={sendToRepeater}
-            onSendToIntruder={sendToIntruder}
-            focusFlow={focusFlow}
-            clearFocus={() => setFocusFlow(null)}
-          />
-        )}
-        {tab === "intercept" && (
-          <InterceptView
-            intercepting={intercepting}
-            setIntercepting={setIntercepting}
-            onQueueChange={setQueueCount}
-          />
-        )}
-        {tab === "repeater" && (
-          <RepeaterView
-            pending={repeaterQueue}
-            clearPending={() => setRepeaterQueue([])}
-          />
-        )}
-        {tab === "intruder" && (
-          <IntruderView seed={intruderSeed} clearSeed={() => setIntruderSeed(null)} />
-        )}
-        {tab === "comparer" && <ComparerView />}
-        {tab === "jwt" && <JwtView />}
-        {tab === "rules" && <RulesView />}
-        {tab === "findings" && <ScannerView onOpenFlow={openFlow} />}
-        {tab === "websocket" && <WebSocketView />}
-        {tab === "sitemap" && <SiteMapView onOpenFindings={() => setTab("findings")} />}
-        {tab === "ai" && <AIView onStatus={setAi} onOpenTargets={() => setTab("findings")} />}
-        {tab === "settings" && <SettingsView />}
+        {opened.map((key) => (
+          <div key={key} className="view" hidden={key !== tab}>
+            <ErrorBoundary>{view(key, key === tab)}</ErrorBoundary>
+          </div>
+        ))}
       </div>
+      <Dialogs />
     </div>
   );
 }

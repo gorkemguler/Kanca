@@ -1,32 +1,25 @@
 import { useEffect, useState } from "react";
-import { api, on, SiteMapNode } from "../lib/api";
-import { ScanPlanPanel, ScanStatusBar, useSiteScan } from "./SiteScan";
-import { CrawlStatusBar, startCrawl, useSpider } from "./Crawl";
-import { useCoalescedRefresh } from "../lib/coalesce";
+import { api, hostOf, matchesTarget, on, ScopeConfig, SiteMapNode } from "../lib/api";
+import { useRefresh } from "../lib/refresh";
+import { useRemembered } from "../lib/remember";
+import { crawl, siteScan } from "../lib/runs";
+import { errText, statusClass } from "../lib/text";
+import { ScanPlanPanel, ScanStatusBar } from "./SiteScan";
+import { CrawlStatusBar, startCrawl } from "./Crawl";
 
-function statusClass(code?: number): string {
-  if (!code) return "dim";
-  if (code >= 500) return "status-5";
-  if (code >= 400) return "status-4";
-  if (code >= 300) return "status-3";
-  if (code >= 200) return "status-2";
-  return "";
-}
-
-function TreeNode({
-  node,
-  depth,
-  onScan,
-  onCrawl,
-}: {
+interface NodeProps {
   node: SiteMapNode;
   depth: number;
+  onOpenFlow: (flowId: number) => void;
   onScan?: (host: string) => void;
   onCrawl?: (host: string) => void;
-}) {
+}
+
+function TreeNode({ node, depth, onOpenFlow, onScan, onCrawl }: NodeProps) {
   const kids = node.children ?? [];
   const [open, setOpen] = useState(depth < 1);
   const hasKids = kids.length > 0;
+  const flowId = node.flowId ?? 0;
 
   return (
     <div>
@@ -35,10 +28,10 @@ function TreeNode({
         style={{
           padding: "3px 8px",
           paddingLeft: 8 + depth * 16,
-          cursor: hasKids ? "pointer" : "default",
+          cursor: hasKids || flowId ? "pointer" : "default",
           borderBottom: "1px solid var(--bg-elev)",
         }}
-        onClick={() => hasKids && setOpen(!open)}
+        onClick={() => (hasKids ? setOpen(!open) : flowId && onOpenFlow(flowId))}
       >
         <span className="dim" style={{ width: 12, display: "inline-block" }}>
           {hasKids ? (open ? "▾" : "▸") : ""}
@@ -49,8 +42,20 @@ function TreeNode({
           </span>
         )}
         <span className="mono grow" title={node.url || node.path}>
-          {depth === 0 ? node.name : "/" + node.name}
+          {depth === 0 ? `${node.scheme}://${node.name}` : "/" + node.name}
         </span>
+        {flowId > 0 && (
+          <button
+            className="scan-site"
+            title="Show the latest request to this address in Proxy History"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenFlow(flowId);
+            }}
+          >
+            View
+          </button>
+        )}
         {node.statusCode ? (
           <span className={"pill " + statusClass(node.statusCode)}>
             {node.statusCode}
@@ -83,33 +88,44 @@ function TreeNode({
         )}
       </div>
       {open &&
-        kids.map((c, i) => <TreeNode key={i} node={c} depth={depth + 1} />)}
+        kids.map((c) => (
+          <TreeNode key={c.name} node={c} depth={depth + 1} onOpenFlow={onOpenFlow} />
+        ))}
     </div>
   );
 }
 
 interface Props {
+  active: boolean;
   onOpenFindings: () => void;
+  onOpenFlow: (flowId: number) => void;
 }
 
-export default function SiteMapView({ onOpenFindings }: Props) {
+export default function SiteMapView({ active, onOpenFindings, onOpenFlow }: Props) {
   const [roots, setRoots] = useState<SiteMapNode[]>([]);
   const [scanHost, setScanHost] = useState<string | null>(null);
-  const { progress } = useSiteScan();
-  const { progress: crawling } = useSpider();
-  const [crawlErr, setCrawlErr] = useState("");
+  const { progress } = siteScan.use();
+  const { progress: crawling } = crawl.use();
+  const [err, setErr] = useState("");
+  const [onlyTargets, setOnlyTargets] = useRemembered("kanca.siteMapOnlyTargets", false);
+  const [targets, setTargets] = useState<string[]>([]);
 
-  const refresh = useCoalescedRefresh(async () => setRoots(await api.getSiteMap()));
+  // A busy page would have it built over and over.
+  const refresh = useRefresh(async () => setRoots((await api.getSiteMap()) ?? []), active, 1000);
 
   useEffect(() => {
     refresh();
-    const offFlow = on("proxy:flow", () => refresh());
-    const offProj = on("project:loaded", () => refresh());
-    return () => {
-      offFlow();
-      offProj();
-    };
-  }, []);
+    const apply = (s: ScopeConfig) => setTargets(s.hosts ?? []);
+    api.getScope().then(apply, (e) => setErr(errText(e)));
+    const offs = [
+      on("history:changed", refresh),
+      on("history:reset", refresh),
+      on("scope:changed", apply),
+    ];
+    return () => offs.forEach((off) => off());
+  }, [refresh]);
+
+  const shown = onlyTargets ? roots.filter((r) => matchesTarget(hostOf(r.name), targets)) : roots;
 
   return (
     <div className="split-v">
@@ -117,25 +133,37 @@ export default function SiteMapView({ onOpenFindings }: Props) {
         <b>Site map</b>
         <span className="dim">endpoints observed through the proxy, by host</span>
         <span className="grow" />
-        <button onClick={refresh}>Refresh</button>
+        <label className="row" title="Hide the hosts that aren't targets (set in the Scanner tab)">
+          <input
+            type="checkbox"
+            checked={onlyTargets}
+            onChange={(e) => setOnlyTargets(e.target.checked)}
+          />
+          <span className="dim">only targets</span>
+        </label>
       </div>
-      {crawlErr && <p className="err-text" style={{ padding: "0 12px" }}>{crawlErr}</p>}
+      {err && <p className="err-text pad">{err}</p>}
       <CrawlStatusBar />
       <ScanStatusBar onOpenFindings={onOpenFindings} />
       {scanHost && <ScanPlanPanel host={scanHost} onClose={() => setScanHost(null)} />}
       <div className="pane">
-        {roots.length === 0 ? (
+        {shown.length === 0 ? (
           <div className="empty">
-            No traffic yet. Browse a target through the proxy to build its map.
+            {roots.length === 0
+              ? "No traffic yet. Browse a target through the proxy to build its map."
+              : targets.length === 0
+                ? "You have no targets yet. Add them in the Scanner tab."
+                : "Nothing captured on your targets yet."}
           </div>
         ) : (
-          roots.map((r, i) => (
+          shown.map((r) => (
             <TreeNode
-              key={i}
+              key={`${r.scheme}://${r.name}`}
               node={r}
               depth={0}
+              onOpenFlow={onOpenFlow}
               onScan={progress ? undefined : setScanHost}
-              onCrawl={crawling ? undefined : async (h) => setCrawlErr(await startCrawl(h))}
+              onCrawl={crawling ? undefined : async (h) => setErr(await startCrawl(h))}
             />
           ))
         )}

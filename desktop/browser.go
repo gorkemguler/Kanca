@@ -9,7 +9,6 @@ import (
 
 	"github.com/gorkemguler/kanca/extension"
 	"github.com/gorkemguler/kanca/internal/launcher"
-	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // OpenBrowser launches Chrome, Edge or Brave in a dedicated Kanca profile that
@@ -19,10 +18,6 @@ func (a *App) OpenBrowser() (string, error) {
 	st, err := a.StartProxy("")
 	if err != nil {
 		return "", err
-	}
-	if a.ctx != nil {
-		// The proxy may have just been started here rather than from the top bar.
-		wruntime.EventsEmit(a.ctx, "proxy:status", st)
 	}
 	b, err := launcher.Open(a.ca, st.Addr, filepath.Join(configDir(), "browser-profile"))
 	if errors.Is(err, launcher.ErrNoBrowser) {

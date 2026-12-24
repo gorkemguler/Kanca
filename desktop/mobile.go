@@ -46,8 +46,7 @@ func (a *App) GetMobileSetup() MobileSetup {
 // SetMobileAccess lets devices on the network use the proxy (allow: listen on
 // every interface) or keeps it to this computer (loopback only), keeping the
 // port. A running proxy is restarted on the new address; if that fails, it is
-// started again where it was, so Kanca isn't left stopped. Listeners get a
-// proxy:status event either way.
+// started again where it was, so Kanca isn't left stopped.
 func (a *App) SetMobileAccess(allow bool) (ProxyStatus, error) {
 	a.mu.Lock()
 	prev, running := a.addr, a.running
@@ -76,11 +75,7 @@ func (a *App) SetMobileAccess(allow bool) (ProxyStatus, error) {
 	}
 	st, err := a.StartProxy(next)
 	if err != nil {
-		if back, berr := a.StartProxy(prev); berr == nil {
-			a.emit("proxy:status", back)
-		}
-		return ProxyStatus{}, err
+		_, _ = a.StartProxy(prev)
 	}
-	a.emit("proxy:status", st)
-	return st, nil
+	return st, err
 }

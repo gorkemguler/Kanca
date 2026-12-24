@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, Rule, RulePart, RulePhase } from "../lib/api";
+import { api, on, Rule, RulePart, RulePhase } from "../lib/api";
+import { errText } from "../lib/text";
 
 const emptyRule = (): Rule => ({
   id: 0,
@@ -15,27 +16,40 @@ const emptyRule = (): Rule => ({
 export default function RulesView() {
   const [rules, setRules] = useState<Rule[]>([]);
   const [error, setError] = useState("");
-  const [saved, setSaved] = useState(false);
+  // Edits that don't apply to the traffic yet.
+  const [unsaved, setUnsaved] = useState(false);
+
+  const load = async () => {
+    setError("");
+    try {
+      setRules((await api.getRules()) ?? []);
+      setUnsaved(false);
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
 
   useEffect(() => {
-    api.getRules().then(setRules).catch(() => setRules([]));
+    void load();
+    // A project brings its own rules.
+    return on("project:loaded", load);
   }, []);
 
+  const change = (next: (rules: Rule[]) => Rule[]) => {
+    setRules(next);
+    setUnsaved(true);
+  };
   const patch = (i: number, p: Partial<Rule>) =>
-    setRules((prev) => prev.map((r, j) => (j === i ? { ...r, ...p } : r)));
-  const remove = (i: number) =>
-    setRules((prev) => prev.filter((_, j) => j !== i));
+    change((prev) => prev.map((r, j) => (j === i ? { ...r, ...p } : r)));
+  const remove = (i: number) => change((prev) => prev.filter((_, j) => j !== i));
 
   const save = async () => {
     setError("");
     try {
       await api.setRules(rules);
-      const fresh = await api.getRules();
-      setRules(fresh);
-      setSaved(true);
-      setTimeout(() => setSaved(false), 1500);
-    } catch (e: any) {
-      setError(String(e?.message ?? e));
+      await load();
+    } catch (e) {
+      setError(errText(e));
     }
   };
 
@@ -44,12 +58,14 @@ export default function RulesView() {
       <div className="toolbar">
         <b>Match &amp; replace</b>
         <span className="dim">
-          regex substitutions applied on the wire (request out, response in)
+          regex substitutions applied on the wire (request out, response in); for headers, leave
+          Match empty to add a header, such as <span className="mono">X-Test: 1</span>
         </span>
         <span className="grow" />
-        <button onClick={() => setRules((p) => [...p, emptyRule()])}>+ Rule</button>
-        <button className="primary" onClick={save}>
-          {saved ? "Saved!" : "Save rules"}
+        {unsaved && <span className="pill warn">not applied yet</span>}
+        <button onClick={() => change((p) => [...p, emptyRule()])}>+ Rule</button>
+        <button className="primary" disabled={!unsaved} onClick={save}>
+          Save rules
         </button>
       </div>
       {error && (
@@ -117,6 +133,7 @@ export default function RulesView() {
                   <input
                     className="mono"
                     style={{ width: "100%" }}
+                    placeholder={r.part === "headers" ? "empty: add a header" : ""}
                     value={r.match}
                     onChange={(e) => patch(i, { match: e.target.value })}
                   />

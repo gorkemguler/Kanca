@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,5 +132,64 @@ func TestScanSiteUnsafeSubmitsOnce(t *testing.T) {
 	// or loses a check, update this number deliberately.
 	if n := posts.Load() - before; n != 11 {
 		t.Fatalf("unsafe submissions = %d, want 11 (one plan, one pass)", n)
+	}
+}
+
+// Whoever hears that a crawl or scan is done can start the next one right away,
+// and can tell the two apart.
+func TestTheNextRunCanStartOnceOneIsDone(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, "<p>hi</p>")
+	}))
+	defer backend.Close()
+	host := strings.TrimPrefix(backend.URL, "http://")
+
+	a, _ := newTestApp(t, "")
+	runs := make(chan int64, 4)
+	var again sync.Map
+	a.notify = func(name string, data any) {
+		var start func() error
+		switch d := data.(type) {
+		case SpiderDone:
+			runs <- d.Run
+			start = func() error { return a.StartSpider(host) }
+		case SiteScanDone:
+			runs <- d.Run
+			start = func() error { return a.ScanSite(host, SiteScanOptions{}) }
+		}
+		if start == nil {
+			return
+		}
+		if _, ran := again.LoadOrStore(name, true); !ran {
+			if a.SpiderStatus() != nil || a.SiteScanStatus() != nil {
+				t.Errorf("%s, but it still has a status", name)
+			}
+			if err := start(); err != nil {
+				t.Errorf("after %s: %v", name, err)
+			}
+		}
+	}
+	a.store.Add(proxy.NewSender(proxy.SenderConfig{}).Send(context.Background(), []byte("GET /?q=1 HTTP/1.1\r\nHost: "+host+"\r\n\r\n"), "http", host))
+	a.AddTarget(host)
+	next := func() int64 {
+		select {
+		case run := <-runs:
+			return run
+		case <-time.After(30 * time.Second):
+			t.Fatal("it didn't end")
+			return 0
+		}
+	}
+	if err := a.StartSpider(host); err != nil {
+		t.Fatal(err)
+	}
+	first, second := next(), next()
+	if err := a.ScanSite(host, SiteScanOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	third, fourth := next(), next()
+	if first >= second || second >= third || third >= fourth {
+		t.Fatalf("runs %d, %d, %d, %d", first, second, third, fourth)
 	}
 }

@@ -1,21 +1,7 @@
 import { useEffect, useState } from "react";
-import {
-  api,
-  hostOf,
-  isNotTarget,
-  on,
-  SiteScanDone,
-  SiteScanPlan,
-  SiteScanProgress,
-} from "../lib/api";
-
-function errText(e: unknown): string {
-  return String((e as any)?.message ?? e);
-}
-
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
-}
+import { api, hostOf, isNotTarget, SiteScanPlan } from "../lib/api";
+import { siteScan } from "../lib/runs";
+import { errText, plural } from "../lib/text";
 
 /** What a scan covers: one site, or every target when host is "". */
 function scanLabel(host: string): string {
@@ -125,10 +111,29 @@ export function ScanPlanPanel({ host, onClose }: PanelProps) {
       ) : (
         <>
           <p>
-            Kanca will probe <b>{plural(plan.safe, "captured GET request")}</b>
-            {plus ? "" : " with parameters"} for reflected XSS, SQL injection, path
-            traversal, open redirect, template injection and CRLF injection
+            {plan.safe > 0 ? (
+              <>
+                Kanca will probe <b>{plural(plan.safe, "captured GET request")}</b>
+                {plus ? "" : " with parameters"}
+              </>
+            ) : (
+              <>
+                None of the captured GET requests {plus ? "can be probed" : "has parameters"}, but
+                the forms and API submissions below can be probed
+              </>
+            )}{" "}
+            for reflected XSS, SQL injection, path traversal, open redirect, template
+            injection and CRLF injection
             {plus && <>, plus the ActiveScan++ checks</>}, one at a time.
+            {plan.alike > 0 && (
+              <span className="dim">
+                {" "}
+                {plan.alike.toLocaleString("en")} more {plan.alike === 1 ? "is" : "are"} left out:
+                like{" "}
+                <span className="mono">/orders/17</span> and{" "}
+                <span className="mono">/orders/18</span>, they differ from these only in an ID.
+              </span>
+            )}
           </p>
           {plan.unsafe > 0 && (
             <label className="ai-option">
@@ -249,31 +254,9 @@ interface StatusProps {
   onOpenFindings?: () => void;
 }
 
-/** useSiteScan follows the running site scan, if any. */
-export function useSiteScan() {
-  const [progress, setProgress] = useState<SiteScanProgress | null>(null);
-  const [done, setDone] = useState<SiteScanDone | null>(null);
-  useEffect(() => {
-    // A scan started earlier keeps running while other tabs are open.
-    api.siteScanStatus().then((p) => p && setProgress(p)).catch(() => {});
-    const offs = [
-      on("sitescan:progress", (p: SiteScanProgress) => {
-        setDone(null);
-        setProgress(p);
-      }),
-      on("sitescan:done", (d: SiteScanDone) => {
-        setProgress(null);
-        setDone(d);
-      }),
-    ];
-    return () => offs.forEach((off) => off());
-  }, []);
-  return { progress, done, clearDone: () => setDone(null) };
-}
-
 /** ScanStatusBar shows a running scan's progress, then its result. */
 export function ScanStatusBar({ onOpenFindings }: StatusProps) {
-  const { progress, done, clearDone } = useSiteScan();
+  const { progress, done } = siteScan.use();
   if (progress) {
     return (
       <div className="scan-status">
@@ -309,7 +292,7 @@ export function ScanStatusBar({ onOpenFindings }: StatusProps) {
           Open Scanner
         </button>
       )}
-      <button onClick={clearDone}>Dismiss</button>
+      <button onClick={siteScan.dismiss}>Dismiss</button>
     </div>
   );
 }

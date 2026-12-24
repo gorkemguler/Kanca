@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, copyText, MobileSetup, on, ProxyStatus, TrustStatus } from "../lib/api";
+import { api, copyText, MobileSetup, on, TrustStatus } from "../lib/api";
+import { errText } from "../lib/text";
+import HostList from "./HostList";
 
 export default function SettingsView() {
   const [ca, setCa] = useState("");
@@ -56,7 +58,24 @@ export default function SettingsView() {
   };
 
   // The trust banner can install the certificate too; stay in step with it.
-  useEffect(() => on("trust:status", (t: TrustStatus) => setTrust(t)), []);
+  useEffect(() => on("trust:status", setTrust), []);
+
+  const [pass, setPass] = useState<string[]>([]);
+  const [passErr, setPassErr] = useState("");
+  useEffect(() => {
+    api.getPassthrough().then((hosts) => setPass(hosts ?? []), (e) => setPassErr(errText(e)));
+    return on("passthrough:changed", (hosts) => setPass(hosts ?? []));
+  }, []);
+  const changePass = async (hosts: string[]): Promise<boolean> => {
+    setPassErr("");
+    try {
+      await api.setPassthrough(hosts);
+      return true;
+    } catch (e) {
+      setPassErr(errText(e));
+      return false;
+    }
+  };
 
   const [mobile, setMobile] = useState<MobileSetup | null>(null);
   const [mobileBusy, setMobileBusy] = useState(false);
@@ -66,7 +85,7 @@ export default function SettingsView() {
   // The proxy can be started, stopped or moved from the top bar too.
   useEffect(() => {
     loadMobile();
-    return on("proxy:status", (_: ProxyStatus) => loadMobile());
+    return on("proxy:status", loadMobile);
   }, []);
 
   const setMobileAccess = async (allow: boolean) => {
@@ -221,6 +240,23 @@ export default function SettingsView() {
           )}
         </div>
       </div>
+
+      <h3 style={{ marginTop: 24 }}>Connections Kanca leaves alone</h3>
+      <div className="callout">
+        Some apps only accept their own certificates, and stop working when their HTTPS
+        connections are intercepted. Connections to the hosts listed here pass through
+        encrypted: Kanca doesn't read or record them. A domain covers its subdomains.
+      </div>
+      <HostList
+        hosts={pass}
+        placeholder="Add a host: api.example.com or example.com"
+        action="Add"
+        onAdd={(h) => changePass([...pass, h])}
+        onRemove={(h) => changePass(pass.filter((x) => x !== h))}
+      >
+        <span className="dim">None: every HTTPS connection is intercepted.</span>
+      </HostList>
+      {passErr && <p className="err-text">{passErr}</p>}
 
       <h3 style={{ marginTop: 24 }}>Root certificate authority</h3>
       <div className="callout">

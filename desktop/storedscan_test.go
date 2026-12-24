@@ -106,4 +106,12 @@ func TestStoredCheckPages(t *testing.T) {
 	if len(got) != 1 || got[0].URL != "https://a:443/book" {
 		t.Fatalf("check pages = %d, want just /book on a", len(got))
 	}
+	// Captured again, it is the later request that is repeated: its cookies are
+	// the freshest.
+	again := mk("GET", "/book", 200, html, "a:443")
+	flows = append(flows, mk("GET", "/new", 200, html, "a:443"), again)
+	got = storedCheckPages(flows, func(h string) bool { return h == "a:443" })
+	if len(got) != 2 || got[0] != again || got[1].URL != "https://a:443/new" {
+		t.Fatalf("after another visit: %v", got)
+	}
 }

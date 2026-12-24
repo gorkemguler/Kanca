@@ -10,7 +10,6 @@ import (
 	"runtime"
 
 	"github.com/gorkemguler/kanca/internal/mcp"
-	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // MCPStatus describes the AI assistant endpoint for the settings screen.
@@ -53,7 +52,7 @@ func (a *App) newMCPServer() *mcp.Server {
 		Scope:      a.targetMatcher,
 		ScopeHosts: func() []string { return a.GetScope().Hosts },
 		Version:    appVersion,
-		OnActivity: func(act mcp.Activity) { wruntime.EventsEmit(a.ctx, "mcp:activity", act) },
+		OnActivity: func(act mcp.Activity) { a.emit("mcp:activity", act) },
 	}, func() mcp.Options {
 		a.mcpMu.Lock()
 		defer a.mcpMu.Unlock()

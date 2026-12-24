@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, DiffResult } from "../lib/api";
+import { errText } from "../lib/text";
 import DiffLines from "./DiffLines";
 
 /** Load a side of the comparison from a history flow's raw response. */
@@ -25,8 +26,8 @@ export default function ComparerView() {
     try {
       setA(await loadFlowResponse(flowA));
       setErr("");
-    } catch (e: any) {
-      setErr(e?.message ?? String(e));
+    } catch (e) {
+      setErr(errText(e));
     }
   };
 
@@ -34,8 +35,8 @@ export default function ComparerView() {
     try {
       setB(await loadFlowResponse(flowB));
       setErr("");
-    } catch (e: any) {
-      setErr(e?.message ?? String(e));
+    } catch (e) {
+      setErr(errText(e));
     }
   };
 
@@ -44,8 +45,8 @@ export default function ComparerView() {
     try {
       setDiff(await api.diffText(a, b));
       setErr("");
-    } catch (e: any) {
-      setErr(e?.message ?? String(e));
+    } catch (e) {
+      setErr(errText(e));
     } finally {
       setBusy(false);
     }

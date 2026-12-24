@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, copyText, on, MCPActivity, MCPLevel, MCPStatus, ScopeConfig } from "../lib/api";
+import { confirmAction } from "../lib/dialog";
+import { errText } from "../lib/text";
 import { hideToken, OPENCODE_DEBUG_CMD, OPENCODE_LIST_CMD, resolveOpencodeExport, resolveOpencodeExportWin, resolveOpencodeLocal, resolveOpencodeRemote } from "../lib/opencode";
 
 const PROMPTS = [
@@ -19,10 +21,6 @@ type Msg = { ok: boolean; text: string } | null;
 // existing imports keep working.
 export { hideToken } from "../lib/opencode";
 
-function errText(e: any): string {
-  return String(e?.message ?? e);
-}
-
 export default function AIView({ onStatus, onOpenTargets }: Props) {
   const [st, setSt] = useState<MCPStatus | null>(null);
   const [scope, setScope] = useState<ScopeConfig | null>(null);
@@ -41,11 +39,15 @@ export default function AIView({ onStatus, onOpenTargets }: Props) {
     api.getMCPStatus().then(apply).catch((e) => setMsg({ ok: false, text: errText(e) }));
     api.getMCPActivity().then((a) => setActivity(a ?? [])).catch(() => {});
     api.getScope().then(setScope).catch(() => {});
-    return on("mcp:activity", (a: MCPActivity) => {
-      setActivity((list) => [...list.slice(-199), a]);
-      // Keeps the request counter current.
-      api.getMCPStatus().then(apply).catch(() => {});
-    });
+    const offs = [
+      on("mcp:activity", (a) => {
+        setActivity((list) => [...list.slice(-199), a]);
+        // Keeps the request counter current.
+        api.getMCPStatus().then(apply).catch(() => {});
+      }),
+      on("scope:changed", setScope),
+    ];
+    return () => offs.forEach((off) => off());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -69,12 +71,12 @@ export default function AIView({ onStatus, onOpenTargets }: Props) {
   };
 
   const newToken = async () => {
-    if (
-      !confirm(
-        "Connected assistants stop working until they use the new token: run the Claude Code command again and re-export KANCA_MCP_TOKEN for Opencode remote. Claude Desktop and Opencode local pick it up by itself.\n\nCreate a new token?"
-      )
-    )
-      return;
+    const yes = await confirmAction(
+      "Create a new token?",
+      "Connected assistants stop working until they use it: run the Claude Code command again, and re-export KANCA_MCP_TOKEN for Opencode remote. Claude Desktop and Opencode local pick it up by themselves.",
+      "Create token"
+    );
+    if (!yes) return;
     setMsg(null);
     try {
       apply(await api.regenerateMCPToken());

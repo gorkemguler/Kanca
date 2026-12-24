@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gorkemguler/kanca/internal/proxy"
@@ -15,6 +16,7 @@ const spiderMaxPages = 200
 
 // SpiderProgress is emitted as "spider:progress" after each request.
 type SpiderProgress struct {
+	Run     int64  `json:"run"` // counts crawls and site scans
 	Host    string `json:"host"`
 	Fetched int    `json:"fetched"`
 	Queued  int    `json:"queued"`
@@ -24,29 +26,37 @@ type SpiderProgress struct {
 
 // SpiderDone is emitted as "spider:done" when a crawl ends.
 type SpiderDone struct {
+	Run     int64  `json:"run"`
 	Host    string `json:"host"`
 	Fetched int    `json:"fetched"`
-	Pages   int    `json:"pages"`
-	Errors  int    `json:"errors"`
-	Stopped bool   `json:"stopped"`
+	// Pages counts the pages it found that weren't captured before, Left those
+	// of them it didn't get to.
+	Pages   int  `json:"pages"`
+	Left    int  `json:"left"`
+	Errors  int  `json:"errors"`
+	Stopped bool `json:"stopped"`
 	// Capped is true when the request cap ran out with pages left to visit.
 	Capped bool `json:"capped"`
 	Max    int  `json:"max"`
+	// Skipped are the links it didn't follow because they look like they log
+	// out or change something.
+	Skipped []string `json:"skipped"`
 }
 
 // StartSpider crawls host (host:port, as the site map shows it), which must be
 // a target, or every target when host is "", in the background. It starts
-// from each site's root and the HTML pages already captured there, sends
+// from each site's root and the links on the pages captured there, sends
 // their cookies so pages behind a login are reached, and records what it
-// fetches in Proxy History, marked as the spider's. Progress arrives as
-// spider:progress events, then spider:done.
+// fetches in Proxy History, marked as the spider's. As captured pages aren't
+// fetched again, crawling again goes on where the last crawl ended. Progress
+// arrives as spider:progress events, then spider:done.
 func (a *App) StartSpider(host string) error {
 	include, err := a.scanFilter(host)
 	if err != nil {
 		return err
 	}
-	seeds, headers := spiderSeeds(a.store.Snapshot(), include)
-	if len(seeds) == 0 {
+	start := newSpiderStart(a.store.Snapshot(), include)
+	if len(start.roots) == 0 {
 		return errors.New("Kanca hasn't captured anything on your targets yet: browse the site through Kanca first, so the spider knows where to start")
 	}
 
@@ -60,64 +70,89 @@ func (a *App) StartSpider(host string) error {
 	a.spiderCancel, a.spiderStopped = cancel, false
 	a.spiderMu.Unlock()
 
+	run, session := a.runs.Add(1), a.session.Load()
 	go func() {
-		defer func() {
-			a.spiderMu.Lock()
-			a.spiderCancel, a.spiderLast, a.spiderStopped = nil, nil, false
-			a.spiderMu.Unlock()
-			cancel()
-		}()
+		defer cancel()
 		res := spider.Run(ctx, spider.Config{
-			Seeds:            seeds,
+			Seeds:            start.roots,
+			Captured:         start.captured,
 			Include:          include,
-			Headers:          func(authority string) http.Header { return headers[strings.ToLower(authority)] },
+			Headers:          start.headersFor,
 			MaxPages:         spiderMaxPages,
 			InsecureUpstream: true,
-			OnFlow:           func(f *proxy.Flow) { a.store.Add(f) },
+			OnFlow: func(f *proxy.Flow) {
+				if a.session.Load() == session {
+					a.store.Add(f)
+				}
+			},
 			OnProgress: func(p spider.Progress) {
-				a.setSpiderProgress(&SpiderProgress{Host: host, Fetched: p.Fetched, Queued: p.Queued, Max: spiderMaxPages, Current: p.Current})
+				a.setSpiderProgress(&SpiderProgress{Run: run, Host: host, Fetched: p.Fetched, Queued: p.Queued, Max: spiderMaxPages, Current: p.Current})
 			},
 		})
+		// Once it is said to be done, another one can start.
 		a.spiderMu.Lock()
 		stopped := a.spiderStopped || res.Stopped
+		a.spiderCancel, a.spiderLast, a.spiderStopped = nil, nil, false
 		a.spiderMu.Unlock()
 		a.emit("spider:done", SpiderDone{
-			Host: host, Fetched: res.Fetched, Pages: res.Pages, Errors: res.Errors,
-			Stopped: stopped, Capped: res.Capped, Max: spiderMaxPages,
+			Run: run, Host: host, Fetched: res.Fetched, Pages: res.Pages, Left: res.Left, Errors: res.Errors,
+			Stopped: stopped, Capped: res.Capped, Max: spiderMaxPages, Skipped: res.Skipped,
 		})
 	}()
 	return nil
 }
 
-// spiderSeeds picks where a crawl starts: every included site's root, plus
-// the HTML pages captured there (their links are what the spider follows).
-// Each site's headers come from the latest request the operator made there
-// rather than the spider, so its cookies are the freshest.
-func spiderSeeds(flows []*proxy.Flow, include func(authority string) bool) ([]string, map[string]http.Header) {
-	var seeds []string
-	seen := map[string]bool{}
-	headers := map[string]http.Header{}
-	add := func(u string) {
-		if !seen[u] {
-			seen[u] = true
-			seeds = append(seeds, u)
+// spiderStart is where a crawl starts.
+type spiderStart struct {
+	roots    []string      // of every site
+	captured []*proxy.Flow // what needn't be fetched again, latest first
+	headers  map[string]http.Header
+}
+
+func newSpiderStart(flows []*proxy.Flow, include func(authority string) bool) spiderStart {
+	st := spiderStart{headers: map[string]http.Header{}}
+	latest := slices.DeleteFunc(slices.Clone(flows), func(f *proxy.Flow) bool {
+		return f.Error != "" || f.StatusCode == 0 || f.InProgress || !include(f.Host)
+	})
+	slices.Reverse(latest)
+	// A site gets the headers of the latest request that the user's browser made
+	// there, so its cookies are the freshest. The assistant may have sent any
+	// headers, so its requests count only if there are no others.
+	for _, by := range []string{"", proxy.ByAI} {
+		for _, f := range latest {
+			auth := strings.ToLower(f.Host)
+			if tool := f.Highlight == proxy.ByAI || f.Highlight == proxy.BySpider; tool && f.Highlight != by {
+				continue
+			}
+			if _, ok := st.headers[auth]; !ok {
+				st.headers[auth] = f.Request.Headers.Clone()
+			}
 		}
 	}
-	for _, f := range flows {
-		if f.Error != "" || f.StatusCode == 0 || !include(f.Host) {
-			continue
+	for _, f := range latest {
+		if root := f.Scheme + "://" + f.Host + "/"; !slices.Contains(st.roots, root) {
+			st.roots = append(st.roots, root)
 		}
-		auth := strings.ToLower(f.Host)
-		if f.Highlight != spider.Highlight {
-			headers[auth] = f.Request.Headers.Clone()
-		}
-		add(f.Scheme + "://" + f.Host + "/")
-		ct := strings.ToLower(f.Response.Headers.Get("Content-Type"))
-		if strings.EqualFold(f.Method, http.MethodGet) && f.StatusCode == http.StatusOK && strings.Contains(ct, "html") {
-			add(f.URL)
+		if strings.EqualFold(f.Method, http.MethodGet) && !worthRetrying(f, st.headersFor(f.Host)) {
+			st.captured = append(st.captured, f)
 		}
 	}
-	return seeds, headers
+	return st
+}
+
+func (st spiderStart) headersFor(authority string) http.Header {
+	return st.headers[strings.ToLower(authority)]
+}
+
+// worthRetrying reports whether asking for f's page with headers may show more
+// than was captured: it wasn't there because of a passing problem, or the
+// cookies have changed since, as after logging in.
+func worthRetrying(f *proxy.Flow, headers http.Header) bool {
+	if f.StatusCode < 300 {
+		return false
+	}
+	return f.StatusCode >= 500 || f.StatusCode == http.StatusTooManyRequests ||
+		!slices.Equal(f.Request.Headers.Values("Cookie"), headers.Values("Cookie"))
 }
 
 // SpiderStatus returns the running crawl's progress, or nil, so a view opened

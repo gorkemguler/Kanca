@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gorkemguler/kanca/internal/activescan"
 	"github.com/gorkemguler/kanca/internal/proxy"
-	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // SiteScanPlan tells the user what a site scan would probe before it starts.
@@ -18,10 +18,14 @@ type SiteScanPlan struct {
 	// ones (forms, API writes), which are only scanned when asked.
 	Safe   int `json:"safe"`
 	Unsafe int `json:"unsafe"`
+	// Alike counts requests left out because others differ from them only in an
+	// ID in the path.
+	Alike int `json:"alike"`
 }
 
 // SiteScanProgress is emitted as "sitescan:progress" before each request.
 type SiteScanProgress struct {
+	Run     int64  `json:"run"` // counts crawls and site scans
 	Host    string `json:"host"`
 	Done    int    `json:"done"`
 	Total   int    `json:"total"`
@@ -31,6 +35,7 @@ type SiteScanProgress struct {
 
 // SiteScanDone is emitted as "sitescan:done" when a site scan ends.
 type SiteScanDone struct {
+	Run     int64  `json:"run"`
 	Host    string `json:"host"`
 	Scanned int    `json:"scanned"`
 	Found   int    `json:"found"`
@@ -75,7 +80,7 @@ func (a *App) PlanSiteScan(host string, opts SiteScanOptions) (SiteScanPlan, err
 		IncludeDelete: opts.IncludeDelete, Plus: opts.Plus,
 		SkipQuery: opts.SkipQuery, SkipBody: opts.SkipBody, SkipJSON: opts.SkipJSON,
 	})
-	return SiteScanPlan{Host: host, Safe: len(p.Safe), Unsafe: len(p.Unsafe)}, nil
+	return SiteScanPlan{Host: host, Safe: len(p.Safe), Unsafe: len(p.Unsafe), Alike: p.Alike}, nil
 }
 
 // scanFilter selects the flows a scan of host may probe ("" = all targets).
@@ -131,13 +136,11 @@ func (a *App) ScanSite(host string, opts SiteScanOptions) error {
 	a.siteScanCancel, a.siteScanStopped = cancel, false
 	a.siteScanMu.Unlock()
 
+	run, add := a.runs.Add(1), a.findingAdder()
 	go func() {
-		defer func() {
-			a.siteScanMu.Lock()
-			a.siteScanCancel, a.siteScanLast, a.siteScanStopped = nil, nil, false
-			a.siteScanMu.Unlock()
-			cancel()
-		}()
+		defer cancel()
+		sender := proxy.NewSender(proxy.SenderConfig{InsecureUpstream: true, KeepAlive: true})
+		defer sender.Close()
 		scanned, found, scanErrs := 0, 0, 0
 		var errSample string
 		for _, f := range flows {
@@ -145,11 +148,11 @@ func (a *App) ScanSite(host string, opts SiteScanOptions) error {
 				break
 			}
 			a.setSiteScanProgress(&SiteScanProgress{
-				Host: host, Done: scanned, Total: len(flows), Current: f.Method + " " + f.Path, Found: found,
+				Run: run, Host: host, Done: scanned, Total: len(flows), Current: f.Method + " " + f.Path, Found: found,
 			})
 			res, runErr := activescan.Run(ctx, activescan.Config{
 				Scheme: f.Scheme, Host: f.Host, Raw: f.Request.Raw,
-				InsecureUpstream: true, Aggressive: opts.Aggressive,
+				Sender: sender, Aggressive: opts.Aggressive,
 				Plus: opts.Plus, PlusHosts: plusHosts,
 				SkipQuery: opts.SkipQuery, SkipBody: opts.SkipBody, SkipJSON: opts.SkipJSON,
 			})
@@ -161,13 +164,13 @@ func (a *App) ScanSite(host string, opts SiteScanOptions) error {
 			}
 			for _, fnd := range res {
 				fnd.FlowID = f.ID
-				if a.scanner.Add(fnd) {
+				if add(fnd) {
 					found++
 				}
 			}
 			scanned++
 			a.setSiteScanProgress(&SiteScanProgress{
-				Host: host, Done: scanned, Total: len(flows), Current: f.Method + " " + f.Path, Found: found,
+				Run: run, Host: host, Done: scanned, Total: len(flows), Current: f.Method + " " + f.Path, Found: found,
 			})
 		}
 		if opts.StoredXSS && ctx.Err() == nil {
@@ -181,20 +184,22 @@ func (a *App) ScanSite(host string, opts SiteScanOptions) error {
 						step = "Stored XSS: looking for them"
 					}
 					a.setSiteScanProgress(&SiteScanProgress{
-						Host: host, Done: p.Done, Total: p.Total, Current: step + " · " + p.Current, Found: found,
+						Run: run, Host: host, Done: p.Done, Total: p.Total, Current: step + " · " + p.Current, Found: found,
 					})
 				},
 			})
 			for _, fnd := range stored {
-				if a.scanner.Add(fnd) {
+				if add(fnd) {
 					found++
 				}
 			}
 		}
+		// Once it is said to be done, another one can start.
 		a.siteScanMu.Lock()
 		stopped := a.siteScanStopped || ctx.Err() != nil
+		a.siteScanCancel, a.siteScanLast, a.siteScanStopped = nil, nil, false
 		a.siteScanMu.Unlock()
-		a.emit("sitescan:done", SiteScanDone{Host: host, Scanned: scanned, Found: found, Stopped: stopped, Errors: scanErrs, ErrorSample: errSample})
+		a.emit("sitescan:done", SiteScanDone{Run: run, Host: host, Scanned: scanned, Found: found, Stopped: stopped, Errors: scanErrs, ErrorSample: errSample})
 	}()
 	return nil
 }
@@ -228,18 +233,14 @@ func (a *App) StopSiteScan() {
 	}
 }
 
-func (a *App) emit(event string, data any) {
-	if a.ctx != nil {
-		wruntime.EventsEmit(a.ctx, event, data)
-	}
-}
-
 // storedCheckPages are the pages a stored-XSS check reloads: the HTML pages
-// captured with GET on the scanned hosts, the spider's included.
+// captured with GET on the scanned hosts, the spider's included, with the
+// request that was captured last, as its cookies are the freshest. Pages seen
+// recently come first.
 func storedCheckPages(flows []*proxy.Flow, include func(authority string) bool) []*proxy.Flow {
 	var out []*proxy.Flow
 	seen := map[string]bool{}
-	for _, f := range flows {
+	for _, f := range slices.Backward(flows) {
 		if f.Error != "" || f.StatusCode != http.StatusOK || !strings.EqualFold(f.Method, http.MethodGet) || !include(f.Host) || seen[f.URL] {
 			continue
 		}

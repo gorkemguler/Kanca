@@ -32,7 +32,10 @@ func TestTargetsAreSeparateFromRecording(t *testing.T) {
 		t.Fatal("record-only-targets should filter recording to targets")
 	}
 
-	if got := a.AddTarget("https://shop.test:8443/x").Hosts; len(got) != 2 || got[1] != "shop.test" {
-		t.Fatalf("AddTarget = %q", got)
+	if cfg, err := a.AddTarget("https://shop.test:8443/x"); err != nil || len(cfg.Hosts) != 2 || cfg.Hosts[1] != "shop.test" {
+		t.Fatalf("AddTarget = %q", cfg.Hosts)
+	}
+	if cfg, err := a.AddTarget("not a host"); err == nil || len(cfg.Hosts) != 2 {
+		t.Fatalf("a bad target was taken: %v, %v", cfg.Hosts, err)
 	}
 }
