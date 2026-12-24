@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -40,19 +41,22 @@ type creator struct {
 	Version string `json:"version"`
 }
 
+// Every number is a float: browsers write durations with fractions, and other
+// tools sizes too.
 type entry struct {
 	StartedDateTime string   `json:"startedDateTime"`
-	Time            int64    `json:"time"`
+	Time            float64  `json:"time"`
 	Request         request  `json:"request"`
 	Response        response `json:"response"`
 	Cache           struct{} `json:"cache"`
 	Timings         timings  `json:"timings"`
+	Comment         string   `json:"comment,omitempty"`
 }
 
 type timings struct {
-	Send    int   `json:"send"`
-	Wait    int64 `json:"wait"`
-	Receive int   `json:"receive"`
+	Send    float64 `json:"send"`
+	Wait    float64 `json:"wait"`
+	Receive float64 `json:"receive"`
 }
 
 type nameValue struct {
@@ -67,8 +71,8 @@ type request struct {
 	Headers     []nameValue `json:"headers"`
 	QueryString []nameValue `json:"queryString"`
 	Cookies     []nameValue `json:"cookies"`
-	HeadersSize int         `json:"headersSize"`
-	BodySize    int         `json:"bodySize"`
+	HeadersSize float64     `json:"headersSize"`
+	BodySize    float64     `json:"bodySize"`
 	PostData    *postData   `json:"postData,omitempty"`
 }
 
@@ -80,22 +84,22 @@ type postData struct {
 }
 
 type response struct {
-	Status      int         `json:"status"`
+	Status      float64     `json:"status"`
 	StatusText  string      `json:"statusText"`
 	HTTPVersion string      `json:"httpVersion"`
 	Headers     []nameValue `json:"headers"`
 	Cookies     []nameValue `json:"cookies"`
 	Content     content     `json:"content"`
 	RedirectURL string      `json:"redirectURL"`
-	HeadersSize int         `json:"headersSize"`
-	BodySize    int         `json:"bodySize"`
+	HeadersSize float64     `json:"headersSize"`
+	BodySize    float64     `json:"bodySize"`
 }
 
 type content struct {
-	Size     int    `json:"size"`
-	MimeType string `json:"mimeType"`
-	Text     string `json:"text,omitempty"`
-	Encoding string `json:"encoding,omitempty"`
+	Size     float64 `json:"size"`
+	MimeType string  `json:"mimeType"`
+	Text     string  `json:"text,omitempty"`
+	Encoding string  `json:"encoding,omitempty"`
 }
 
 func build(flows []*proxy.Flow, version string) doc {
@@ -123,7 +127,7 @@ func buildEntry(f *proxy.Flow) entry {
 		QueryString: queryPairs(f.URL),
 		Cookies:     requestCookies(f.Request.Headers),
 		HeadersSize: headerSize(f.Request.Raw, f.Request.Body),
-		BodySize:    len(f.Request.Body),
+		BodySize:    float64(len(f.Request.Body)),
 	}
 	if len(f.Request.Body) > 0 {
 		text, enc := encodeBody(f.Request.Body)
@@ -139,20 +143,20 @@ func buildEntry(f *proxy.Flow) entry {
 
 	respText, respEnc := encodeBody(f.Response.Body)
 	resp := response{
-		Status:      f.StatusCode,
+		Status:      float64(f.StatusCode),
 		StatusText:  http.StatusText(f.StatusCode),
 		HTTPVersion: "HTTP/1.1",
 		Headers:     headers(f.Response.Headers),
 		Cookies:     responseCookies(f.Response.Headers),
 		Content: content{
-			Size:     len(f.Response.Body),
+			Size:     float64(len(f.Response.Body)),
 			MimeType: f.Response.Headers.Get("Content-Type"),
 			Text:     respText,
 			Encoding: respEnc,
 		},
 		RedirectURL: f.Response.Headers.Get("Location"),
 		HeadersSize: headerSize(f.Response.Raw, f.Response.Body),
-		BodySize:    len(f.Response.Body),
+		BodySize:    float64(len(f.Response.Body)),
 	}
 
 	started := f.Started
@@ -161,10 +165,11 @@ func buildEntry(f *proxy.Flow) entry {
 	}
 	return entry{
 		StartedDateTime: started.Format(time.RFC3339Nano),
-		Time:            f.Duration,
+		Time:            float64(f.Duration),
 		Request:         req,
 		Response:        resp,
-		Timings:         timings{Send: 0, Wait: f.Duration, Receive: 0},
+		Timings:         timings{Wait: float64(f.Duration)},
+		Comment:         f.Comment,
 	}
 }
 
@@ -197,11 +202,11 @@ func encodeBody(b []byte) (text, encoding string) {
 
 // headerSize derives the on-the-wire header length from the captured raw
 // bytes. It returns -1 (HAR for "unknown") when the numbers don't add up.
-func headerSize(raw, body []byte) int {
+func headerSize(raw, body []byte) float64 {
 	if len(raw) < len(body) {
 		return -1
 	}
-	return len(raw) - len(body)
+	return float64(len(raw) - len(body))
 }
 
 // queryPairs splits a URL's query string into HAR name/value pairs. Badly
@@ -303,7 +308,7 @@ func Unmarshal(data []byte) ([]*proxy.Flow, error) {
 }
 
 func entryToFlow(id int64, e *entry) (*proxy.Flow, error) {
-	reqBody := decodeBody(e.Request.PostData.textAndEnc())
+	reqBody := e.Request.PostData.body()
 	respBody := decodeBody(e.Response.Content.Text, e.Response.Content.Encoding)
 
 	u, _ := url.Parse(e.Request.URL)
@@ -324,6 +329,7 @@ func entryToFlow(id int64, e *entry) (*proxy.Flow, error) {
 		scheme = "https"
 	}
 
+	status := int(e.Response.Status)
 	method := orDefault(e.Request.Method, "GET")
 	reqHeaders := toHeader(e.Request.Headers)
 	respHeaders := toHeader(e.Response.Headers)
@@ -335,8 +341,9 @@ func entryToFlow(id int64, e *entry) (*proxy.Flow, error) {
 		Host:       host,
 		Path:       path,
 		URL:        e.Request.URL,
-		StatusCode: e.Response.Status,
-		Duration:   e.Time,
+		StatusCode: status,
+		Duration:   int64(math.Round(e.Time)),
+		Comment:    e.Comment,
 		Started:    parseTime(e.StartedDateTime),
 		Request: proxy.Message{
 			Raw:           buildRequestRaw(method, path, host, reqHeaders, reqBody),
@@ -345,7 +352,7 @@ func entryToFlow(id int64, e *entry) (*proxy.Flow, error) {
 			ContentLength: int64(len(reqBody)),
 		},
 		Response: proxy.Message{
-			Raw:           buildResponseRaw(e.Response.Status, e.Response.StatusText, respHeaders, respBody),
+			Raw:           buildResponseRaw(status, e.Response.StatusText, respHeaders, respBody),
 			Headers:       respHeaders,
 			Body:          respBody,
 			ContentLength: int64(len(respBody)),
@@ -353,11 +360,19 @@ func entryToFlow(id int64, e *entry) (*proxy.Flow, error) {
 	}, nil
 }
 
-func (p *postData) textAndEnc() (string, string) {
-	if p == nil {
-		return "", ""
+// body returns the request body. Some tools give a form's parameters only.
+func (p *postData) body() []byte {
+	switch {
+	case p == nil:
+		return nil
+	case p.Text == "" && strings.HasPrefix(strings.ToLower(p.MimeType), "application/x-www-form-urlencoded"):
+		pairs := make([]string, len(p.Params))
+		for i, v := range p.Params {
+			pairs[i] = url.QueryEscape(v.Name) + "=" + url.QueryEscape(v.Value)
+		}
+		return []byte(strings.Join(pairs, "&"))
 	}
-	return p.Text, p.Encoding
+	return decodeBody(p.Text, p.Encoding)
 }
 
 func decodeBody(text, encoding string) []byte {

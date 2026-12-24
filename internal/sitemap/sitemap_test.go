@@ -88,3 +88,12 @@ func TestMostRecentWins(t *testing.T) {
 		t.Fatalf("count = %d, want 2", a.Count)
 	}
 }
+
+// A tunnel whose client refused Kanca's certificate is recorded, but isn't a
+// page of the site.
+func TestTunnelsAreLeftOut(t *testing.T) {
+	roots := Build([]*proxy.Flow{mk(1, "https", "pinned.test:443", "", "CONNECT", 0), mk(2, "https", "x.test", "/a", "GET", 200)})
+	if len(roots) != 1 || roots[0].Name != "x.test" {
+		t.Fatalf("%d hosts in the site map", len(roots))
+	}
+}

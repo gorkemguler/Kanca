@@ -241,3 +241,41 @@ func TestMarshalFillsQueryCookiesSizes(t *testing.T) {
 		t.Fatalf("header sizes wrong: %d / %d", e.Request.HeadersSize, e.Response.HeadersSize)
 	}
 }
+
+// What Chrome's "Save all as HAR" writes: durations with fractions, sizes of
+// -1, fields of its own.
+const chromeHAR = `{"log":{"version":"1.2","creator":{"name":"WebInspector","version":"537.36"},"pages":[],"entries":[{
+"_initiator":{"type":"other"},"_priority":"VeryHigh","_resourceType":"document","cache":{},"connection":"443",
+"pageref":"page_1","request":{"method":"POST","url":"https://shop.example/login?next=%2F","httpVersion":"http/2.0",
+"headers":[{"name":":authority","value":"shop.example"},{"name":"content-type","value":"application/x-www-form-urlencoded"}],
+"queryString":[{"name":"next","value":"%2F"}],"cookies":[],"headersSize":-1,"bodySize":11,
+"postData":{"mimeType":"application/x-www-form-urlencoded","params":[{"name":"user","value":"a b"},{"name":"p","value":"x&y"}]}},
+"response":{"status":200,"statusText":"","httpVersion":"http/2.0","headers":[{"name":"content-type","value":"text/html"}],
+"cookies":[],"content":{"size":5,"mimeType":"text/html","text":"hello"},"redirectURL":"","headersSize":-1,"bodySize":-1,"_transferSize":312},
+"serverIPAddress":"192.0.2.1","startedDateTime":"2026-12-01T10:20:30.123Z","time":123.70800000033341,
+"timings":{"blocked":2.1,"dns":-1,"ssl":-1,"connect":-1,"send":0.123,"wait":120.5,"receive":0.9,"_blocked_queueing":1.9}}]}}`
+
+func TestUnmarshalChromeExport(t *testing.T) {
+	flows, err := Unmarshal([]byte(chromeHAR))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := flows[0]
+	if f.Duration != 124 || f.StatusCode != 200 || f.Response.BodyString() != "hello" {
+		t.Errorf("flow = %+v", f)
+	}
+	if got := f.Request.BodyString(); got != "user=a+b&p=x%26y" {
+		t.Errorf("request body = %q", got)
+	}
+}
+
+func TestCommentsSurviveExport(t *testing.T) {
+	out, err := Marshal([]*proxy.Flow{{ID: 1, Method: "GET", Scheme: "https", Host: "a", Path: "/", URL: "https://a/", Comment: "check this"}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flows, err := Unmarshal(out)
+	if err != nil || flows[0].Comment != "check this" {
+		t.Fatalf("comment lost: %+v, %v", flows, err)
+	}
+}

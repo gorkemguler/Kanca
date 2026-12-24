@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -393,5 +394,31 @@ func TestDelaySlowsDispatch(t *testing.T) {
 	}
 	if n != 4 {
 		t.Fatalf("results = %d, want 4", n)
+	}
+}
+
+// A payload that changes the length of the body used to be cut off, or to keep
+// the server waiting for the rest.
+func TestContentLengthFollowsThePayload(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_, _ = w.Write(body)
+	}))
+	defer backend.Close()
+	u, _ := url.Parse(backend.URL)
+	tmpl, err := Parse([]byte("POST / HTTP/1.1\r\nHost: "+u.Host+"\r\nContent-Length: 8\r\n\r\nid=§1§&x=2"), DefaultMarker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for keep, want := range map[bool]string{false: "id=12345&x=2", true: "id=12345"} {
+		a, err := NewAttack(tmpl, Config{Type: Sniper, Scheme: "http", Host: u.Host, Payloads: [][]string{{"12345"}}, KeepLength: keep})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for res := range a.Run(context.Background()) {
+			if got := res.Flow.Response.BodyString(); got != want {
+				t.Errorf("KeepLength %v: the server got %q, want %q (%s)", keep, got, want, res.Error)
+			}
+		}
 	}
 }

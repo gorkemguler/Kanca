@@ -3,6 +3,7 @@ package wordlist
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -48,7 +49,7 @@ func TestSaveGetDeletePersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("store file mode = %v, want 0600", info.Mode().Perm())
 	}
 	if err := s2.Delete("mine"); err != nil {

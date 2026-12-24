@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,9 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 		},
 		ScopeOn:    true,
 		ScopeHosts: []string{"example.com"},
+		Repeater:   []RepeaterTab{{Name: "Tab 1", Scheme: "https", Host: "example.com", Raw: []byte("GET / HTTP/1.1\r\n\r\n\x00\xff")}},
+		WebSockets: []WebSocket{{ID: 7, Host: "example.com", URL: "wss://example.com/ws", OpenedAt: time.Unix(1700000000, 0).UTC(),
+			Frames: []WebSocketFrame{{Direction: "client->server", Opcode: "binary", Final: true, Payload: []byte{0, 0xff}}}}},
 	}
 
 	path := filepath.Join(t.TempDir(), "session.kanca.json")
@@ -55,6 +59,10 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 	if !loaded.ScopeOn || len(loaded.ScopeHosts) != 1 {
 		t.Fatalf("scope lost: %+v", loaded)
+	}
+
+	if !reflect.DeepEqual(loaded.Repeater, f.Repeater) || !reflect.DeepEqual(loaded.WebSockets, f.WebSockets) {
+		t.Fatalf("repeater tabs or WebSockets lost: %+v %+v", loaded.Repeater, loaded.WebSockets)
 	}
 
 	flows := loaded.FlowList()
@@ -223,5 +231,39 @@ func TestSaveReplacesAtomicallyAndLeavesNoTempFiles(t *testing.T) {
 	}
 	if len(loaded.Flows) != 1 || loaded.Flows[0].ID != 1 {
 		t.Fatalf("last save did not win: %+v", loaded.Flows)
+	}
+}
+
+// Files of version 0.3.x have the flows in the middle, and none may be null.
+func TestLoadOlderFiles(t *testing.T) {
+	for _, c := range []struct {
+		data  string
+		flows int
+	}{
+		{`{"version": "0.3.3", "savedAt": "2026-10-20T10:00:00Z", "flows": [{"id": 1, "reqRaw": "R0VU"}, {"id": 2}],
+			"rules": null, "findings": [{"id": 4, "title": "x"}], "scopeEnabled": true, "scopeHosts": ["a.test"]}`, 2},
+		{`{"version": "1", "flows": null, "findings": [{"id": 4}], "scopeEnabled": true, "scopeHosts": ["a.test"]}`, 0},
+		{`{"flows": [], "findings": [{"id": 4}], "scopeEnabled": true, "scopeHosts": ["a.test"], "from the future": {"a": [1]}}`, 0},
+	} {
+		path := filepath.Join(t.TempDir(), "old.kanca.json")
+		if err := os.WriteFile(path, []byte(c.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := Load(path)
+		if err != nil {
+			t.Fatalf("%s: %v", c.data, err)
+		}
+		if len(f.Flows) != c.flows || len(f.Findings) != 1 || f.Findings[0].ID != 4 || !f.ScopeOn || len(f.ScopeHosts) != 1 {
+			t.Errorf("%s: got %+v", c.data, f)
+		}
+	}
+	for _, data := range []string{``, `[]`, `{"flows": {}}`, `{"flows": [{"id": 1}`, `{"flows": [1]}`, `{"flows": []`} {
+		path := filepath.Join(t.TempDir(), "broken.kanca.json")
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Errorf("%q was accepted", data)
+		}
 	}
 }

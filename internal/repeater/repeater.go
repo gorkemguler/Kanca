@@ -4,9 +4,17 @@ package repeater
 
 import (
 	"context"
+	"sort"
+	"strconv"
 	"sync"
 
 	"github.com/gorkemguler/kanca/internal/proxy"
+)
+
+// A tab remembers its latest exchanges, as long as they aren't too large.
+const (
+	maxHistory      = 100
+	maxHistoryBytes = 64 << 20
 )
 
 // Tab is a single repeater workspace: an editable request bound to a target,
@@ -20,6 +28,9 @@ type Tab struct {
 
 	// History holds past sends, newest last.
 	History []*proxy.Flow `json:"history"`
+
+	// stop cancels the request being sent, if any.
+	stop context.CancelFunc
 }
 
 // Repeater owns a set of tabs and a shared sender.
@@ -39,21 +50,33 @@ func New(insecure bool) *Repeater {
 }
 
 // NewTab creates a tab seeded with the given request. name may be empty.
-func (r *Repeater) NewTab(name, scheme, host string, raw []byte) *Tab {
+func (r *Repeater) NewTab(name, scheme, host string, raw []byte) Tab {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return *r.add(name, scheme, host, raw)
+}
+
+func (r *Repeater) add(name, scheme, host string, raw []byte) *Tab {
 	r.seq++
 	if name == "" {
-		name = defaultName(r.seq)
+		name = "Tab " + strconv.FormatInt(r.seq, 10)
 	}
 	t := &Tab{ID: r.seq, Name: name, Scheme: scheme, Host: host, Raw: raw}
 	r.tabs[t.ID] = t
 	return t
 }
 
-// FromFlow seeds a new tab from a captured flow.
-func (r *Repeater) FromFlow(f *proxy.Flow) *Tab {
-	return r.NewTab("", f.Scheme, f.Host, f.Request.Raw)
+// Restore replaces all tabs with saved ones, of which only the name, target
+// and request matter.
+func (r *Repeater) Restore(saved []Tab) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id := range r.tabs {
+		r.remove(id)
+	}
+	for _, t := range saved {
+		r.add(t.Name, t.Scheme, t.Host, t.Raw)
+	}
 }
 
 // Update replaces a tab's editable request bytes and target.
@@ -69,67 +92,88 @@ func (r *Repeater) Update(id int64, scheme, host string, raw []byte) bool {
 }
 
 // Send dispatches the tab's current request and appends the resulting flow to
-// its history, returning that flow.
+// its history, returning that flow. A request the tab is still waiting for is
+// given up.
 func (r *Repeater) Send(ctx context.Context, id int64) (*proxy.Flow, bool) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	r.mu.Lock()
 	t, ok := r.tabs[id]
 	if !ok {
 		r.mu.Unlock()
 		return nil, false
 	}
+	if t.stop != nil {
+		t.stop()
+	}
+	t.stop = cancel
 	scheme, host, raw := t.Scheme, t.Host, append([]byte(nil), t.Raw...)
 	r.mu.Unlock()
 
 	f := r.sender.Send(ctx, raw, scheme, host)
 
 	r.mu.Lock()
-	if t, ok := r.tabs[id]; ok {
-		t.History = append(t.History, f)
-	}
+	t.record(f)
 	r.mu.Unlock()
 	return f, true
 }
 
-// Tabs returns a snapshot of all tabs.
-func (r *Repeater) Tabs() []*Tab {
+// Cancel gives up the request a tab is waiting for, which then ends in an
+// error.
+func (r *Repeater) Cancel(id int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]*Tab, 0, len(r.tabs))
-	for _, t := range r.tabs {
-		out = append(out, t)
+	if t := r.tabs[id]; t != nil && t.stop != nil {
+		t.stop()
 	}
+}
+
+func (t *Tab) record(f *proxy.Flow) {
+	h := append(t.History[:len(t.History):len(t.History)], f)
+	size := 0
+	for i := len(h) - 1; i >= 0; i-- {
+		size += len(h[i].Request.Raw) + len(h[i].Response.Raw)
+		if i < len(h)-1 && (size > maxHistoryBytes || len(h)-i > maxHistory) {
+			h = h[i+1:]
+			break
+		}
+	}
+	t.History = h
+}
+
+// Get returns a tab.
+func (r *Repeater) Get(id int64) (Tab, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tabs[id]
+	if !ok {
+		return Tab{}, false
+	}
+	return *t, true
+}
+
+// Tabs returns a snapshot of all tabs, oldest first.
+func (r *Repeater) Tabs() []Tab {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Tab, 0, len(r.tabs))
+	for _, t := range r.tabs {
+		out = append(out, *t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-// Close removes a tab.
+// Close removes a tab and gives up what it is waiting for.
 func (r *Repeater) Close(id int64) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.remove(id)
+}
+
+func (r *Repeater) remove(id int64) {
+	if t := r.tabs[id]; t != nil && t.stop != nil {
+		t.stop()
+	}
 	delete(r.tabs, id)
-	r.mu.Unlock()
-}
-
-func defaultName(n int64) string {
-	return "Tab " + itoa(n)
-}
-
-func itoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

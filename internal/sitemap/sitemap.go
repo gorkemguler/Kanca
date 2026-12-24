@@ -4,6 +4,7 @@
 package sitemap
 
 import (
+	"net/http"
 	"sort"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 // Method. Count is the number of observed requests at or below the node.
 type Node struct {
 	Name       string  `json:"name"`             // path segment label, or the host at the root
+	Scheme     string  `json:"scheme,omitempty"` // of a root
 	Path       string  `json:"path"`             // full path from the host root ("/api/users")
 	URL        string  `json:"url,omitempty"`    // full URL, when this node is an endpoint
 	Method     string  `json:"method,omitempty"` // last observed method at this exact path
@@ -26,26 +28,25 @@ type Node struct {
 
 // Build groups flows by scheme://host and returns one root Node per host, each
 // holding the path tree beneath it. Roots and children are sorted by name for
-// stable rendering.
+// stable rendering. Tunnels are left out, as they have no path.
 func Build(flows []*proxy.Flow) []*Node {
-	roots := map[string]*Node{}
-	var order []string
+	nodes := map[string]*Node{} // by host and path, for speed
+	out := []*Node{}
 
 	for _, f := range flows {
-		hostKey := f.Scheme + "://" + f.Host
-		root, ok := roots[hostKey]
-		if !ok {
-			root = &Node{Name: f.Host, Path: "/"}
-			roots[hostKey] = root
-			order = append(order, hostKey)
+		if f.Method == http.MethodConnect {
+			continue
 		}
-		insert(root, f, hostKey)
+		hostKey := f.Scheme + "://" + f.Host
+		root := nodes[hostKey]
+		if root == nil {
+			root = &Node{Name: f.Host, Scheme: f.Scheme, Path: "/"}
+			nodes[hostKey] = root
+			out = append(out, root)
+		}
+		insert(nodes, root, f, hostKey)
 	}
 
-	out := make([]*Node, 0, len(order))
-	for _, k := range order {
-		out = append(out, roots[k])
-	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	for _, r := range out {
 		sortTree(r)
@@ -55,7 +56,7 @@ func Build(flows []*proxy.Flow) []*Node {
 
 // insert walks a flow's path segments from root, creating directory nodes as
 // needed and marking the final node as an endpoint.
-func insert(root *Node, f *proxy.Flow, hostKey string) {
+func insert(nodes map[string]*Node, root *Node, f *proxy.Flow, hostKey string) {
 	root.Count++
 	path := pathOnly(f.Path)
 	segments := splitPath(path)
@@ -64,9 +65,10 @@ func insert(root *Node, f *proxy.Flow, hostKey string) {
 	built := ""
 	for _, seg := range segments {
 		built += "/" + seg
-		child := findChild(cur, seg)
+		child := nodes[hostKey+built]
 		if child == nil {
 			child = &Node{Name: seg, Path: built}
+			nodes[hostKey+built] = child
 			cur.Children = append(cur.Children, child)
 		}
 		child.Count++
@@ -80,15 +82,6 @@ func insert(root *Node, f *proxy.Flow, hostKey string) {
 		cur.FlowID = f.ID
 		cur.URL = f.URL
 	}
-}
-
-func findChild(n *Node, name string) *Node {
-	for _, c := range n.Children {
-		if c.Name == name {
-			return c
-		}
-	}
-	return nil
 }
 
 func sortTree(n *Node) {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gorkemguler/kanca/internal/proxy"
+	"github.com/gorkemguler/kanca/internal/rawtext"
 )
 
 // AttackType selects how payloads are distributed across positions.
@@ -52,6 +53,10 @@ type Config struct {
 	// so rate-limited targets and WAFs are not hammered. Zero means full speed.
 	DelayMs int
 
+	// KeepLength sends the template's Content-Length as it is. Otherwise it is
+	// set to the length of the body with the payloads in it.
+	KeepLength bool
+
 	// InsecureUpstream disables upstream TLS verification.
 	InsecureUpstream bool
 }
@@ -67,7 +72,7 @@ const MaxPlannedRequests = 20000
 type Result struct {
 	Index      int         `json:"index"`
 	Payloads   []string    `json:"payloads"`
-	Flow       *proxy.Flow `json:"flow"`
+	Flow       *proxy.Flow `json:"-"`
 	StatusCode int         `json:"statusCode"`
 	Length     int         `json:"length"`
 	DurationMs int64       `json:"durationMs"`
@@ -128,7 +133,7 @@ func NewAttack(tmpl *Template, cfg Config) (*Attack, error) {
 	a := &Attack{
 		tmpl:     tmpl,
 		cfg:      cfg,
-		sender:   proxy.NewSender(proxy.SenderConfig{InsecureUpstream: cfg.InsecureUpstream}),
+		sender:   proxy.NewSender(proxy.SenderConfig{InsecureUpstream: cfg.InsecureUpstream, KeepAlive: true}),
 		resumeCh: make(chan struct{}),
 	}
 	if cfg.GrepMatch != "" {
@@ -252,6 +257,7 @@ func (a *Attack) Run(ctx context.Context) <-chan Result {
 			}(j)
 		}
 		wg.Wait()
+		a.sender.Close()
 	}()
 	return out
 }
@@ -336,6 +342,9 @@ func (a *Attack) Truncated() bool {
 
 func (a *Attack) dispatch(ctx context.Context, j job) Result {
 	raw := a.tmpl.Render(j.values)
+	if !a.cfg.KeepLength {
+		raw = rawtext.FixLength(raw)
+	}
 	f := a.sender.Send(ctx, raw, a.cfg.Scheme, a.cfg.Host)
 	res := Result{
 		Index:      j.index,
@@ -346,11 +355,14 @@ func (a *Attack) dispatch(ctx context.Context, j job) Result {
 		DurationMs: f.Duration,
 		Error:      f.Error,
 	}
-	if a.grep != nil && f.Error == "" {
-		res.Matched = a.grep.Match(f.Response.DecodedBody())
-	}
-	if a.extract != nil && f.Error == "" {
-		res.Extracted = extractFirst(a.extract, f.Response.DecodedBody())
+	if f.Error == "" && (a.grep != nil || a.extract != nil) {
+		body := f.Response.DecodedBody()
+		if a.grep != nil {
+			res.Matched = a.grep.Match(body)
+		}
+		if a.extract != nil {
+			res.Extracted = extractFirst(a.extract, body)
+		}
 	}
 	return res
 }
