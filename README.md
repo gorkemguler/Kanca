@@ -49,8 +49,8 @@ Grab the file for your system from the
 
 | Platform | File | Run |
 | --- | --- | --- |
-| macOS (Intel + Apple silicon) | `kanca-macos-universal.zip` | Unzip, then right-click `kanca.app` → **Open** the first time (it isn't notarised, so Gatekeeper asks once). |
-| Windows (x64) | `kanca-windows-amd64.zip` | Unzip and run `kanca.exe`. If SmartScreen warns, choose **More info → Run anyway**. |
+| macOS 13 or later (Intel + Apple silicon) | `kanca-macos-universal.zip` | Unzip, then right-click `kanca.app` → **Open** the first time (it isn't notarised, so Gatekeeper asks once). |
+| Windows 10 or later (x64) | `kanca-windows-amd64.zip` | Unzip and run `kanca.exe`. If SmartScreen warns, choose **More info → Run anyway**. |
 | Linux (x64) | `kanca-linux-amd64.tar.gz` | Extract and run `./kanca` (needs `libgtk-3` and `libwebkit2gtk-4.0`). |
 
 Prefer to build it yourself? See [Desktop app](#desktop-app).
@@ -228,9 +228,9 @@ access control, and verify anything you suspect."*
 
 | Tool | What Claude can do with it |
 | --- | --- |
-| `list_flows`, `get_flow` | List and filter captured requests; read a request and its (decoded) response. |
-| `get_sitemap`, `get_scope` | See the target's structure and what it is allowed to test. |
-| `list_findings`, `add_finding` | Read Kanca's findings and record new ones with evidence. |
+| `list_flows`, `get_flow` | List captured requests, by host or text; read a request and its (decoded) response. |
+| `get_sitemap`, `get_scope` | See the target's structure, and what it is allowed to test. |
+| `list_findings`, `add_finding` | Read Kanca's findings, by host and severity, with your verdict on them; record new ones with evidence. |
 | `send_request` | Send a raw request to one of your targets; it is recorded in Proxy History. |
 | `active_scan` | Run Kanca's [active scanner](#features-mvp) on a captured request, optionally with the ActiveScan++ checks. |
 
@@ -245,8 +245,11 @@ Guard rails:
 - **Budgeted.** At most 500 requests per session, active-scan probes included.
   Turning AI access off and on starts a new session.
 - **Secrets masked by default.** Cookies, tokens, passwords, API keys and JWTs
-  reach Claude as placeholders like `[[KANCA_SECRET_1]]`, and Kanca puts the real
-  values back when Claude sends a request. Untick **Mask secrets** to show them.
+  reach Claude as placeholders like `[[KANCA_SECRET_1]]`, also where a page or an
+  error message repeats them, and Kanca puts the real values back when Claude
+  sends a request. It goes by the names of headers, fields and parameters, so a
+  secret under an unusual name can get through. Untick **Mask secrets** to show
+  them all.
 - **DELETE is off by default.** `send_request` and `active_scan` refuse DELETE
   requests unless **Allow DELETE requests** is ticked, because replaying a scan
   repeats the deletion and can remove real data.
@@ -265,23 +268,24 @@ the [CLI](#quick-start--headless-cli) and prints the commands to connect.
 | Feature | What it does |
 | --- | --- |
 | **Intercepting proxy** | Terminates TLS with an on-the-fly per-host certificate signed by a local root CA, so HTTPS traffic can be inspected and modified. |
-| **HTTP history** | Every request/response is captured, searchable and filterable, with the full raw bytes of each side. Filter by method and hidden status codes, save filter presets, and tag flows with notes and highlight colours. Any flow can emit a CSRF proof-of-concept form. |
-| **Interception queue** | Pause requests (and optionally responses), edit the raw bytes, then forward or drop them. |
+| **HTTP history** | Every request/response is captured, with the full raw bytes of each side: search, sort by any column, filter by method, hidden status codes or to your targets only, and save filter presets. Tag flows with notes and highlight colours. Any flow can emit a CSRF proof-of-concept form. The latest 100,000 requests are kept, up to 1 GB. |
+| **Interception queue** | Pause requests (and optionally responses), on every site or only on your targets, edit them, then forward or drop them. Editing the text around an uploaded file leaves the file intact, to the byte. |
 | **Repeater** | Take any request, tweak it freely, and resend it as many times as you like — each tab keeps its own send history, and a line diff compares a response with the previous send. |
 | **Comparer** | Compare any two texts side by side: two responses, two requests, or pasted payloads — load either side straight from a history flow. |
 | **JWT workbench** | Decode a token, edit its payload, re-sign it (HS256/384/512) or strip it to `none`, and verify against a secret. |
 | **Intruder / fuzzer** | Automated payload injection with four attack types (sniper, battering ram, pitchfork, cluster bomb), concurrency control, inter-request delay, pause/resume, grep-match highlighting and grep-extract harvesting. Positions are marked with paired `§` markers, e.g. `/user/§1§` (the legacy `FUZZ` keyword is still accepted as an optional shorthand); payload sets come from a list, a saved or built-in **wordlist** (load, save and delete them right in the payload editor; yours live in `~/.kanca/wordlists.json`), or a generated numeric range, with per-set processors (URL/base64 encode, upper/lower, MD5/SHA-1/SHA-256). Combination space is capped for safety. |
 | **Targets** | Set in the **Scanner** tab: the hosts you may test (exact, parent-domain or `*.` wildcard; pasting a URL works). Active scans, site scans and the AI assistant refuse anything else, while every site is still recorded unless you choose *Only record traffic to targets*. |
-| **Readable bodies** | Browsers ask for `br` and `zstd`, which Kanca can't decode, so it asks servers only for `gzip` and `deflate` and decodes those for display, search, Intruder grep and scanning. |
+| **Readable bodies** | Browsers ask for `br` and `zstd`; Kanca asks servers only for `gzip` and `deflate`, which it decodes for display, search, Intruder grep and scanning. **Format JSON** lays out minified JSON, and pages in older character sets (windows-1254, Shift_JIS…) are shown as readable text. |
+| **Connections left alone** | Some apps only accept their own certificate and stop working when their HTTPS is intercepted. Click **Don't intercept** on such a connection in Proxy History, or list the host in **CA / Settings**, and its connections pass through encrypted: Kanca neither reads nor records them. |
 | **Site map** | Captured traffic arranged as a per-host tree of URL paths, so you can see a target's structure rather than a flat log. |
-| **Spider** | **Crawl targets** in the Scanner tab (or **Crawl** on a host in the Site Map) follows the links on your targets to find pages you haven't visited, starting from each site's root and the pages you captured, with your cookies so pages behind a login are reached. It only sends GET requests: links, frames, GET forms with their default values and `/sitemap.xml`; it never submits POST forms, skips logout links and static files, and never leaves your targets. Pages it fetches go to Proxy History (tagged **Spider**) and the site map, ready for a site scan. At most 200 requests per crawl, and three URLs that differ only in their parameter values. It doesn't run JavaScript, so links a page builds in the browser stay unseen. |
-| **Match & replace** | Regex substitutions applied on the wire — rewrite the request line, a header, or the body of outbound requests and inbound responses (Content-Length is kept correct). |
+| **Spider** | **Crawl targets** in the Scanner tab (or **Crawl** on a host in the Site Map) follows the links on your targets to find pages you haven't visited, with your cookies so pages behind a login are reached. It reads the links of the pages you captured without fetching those again, and sends at most 200 requests; crawl again and it goes on where it stopped. It only sends GET requests: links, frames, GET forms with their default values and `/sitemap.xml`. It never submits POST forms or leaves your targets, and skips static files and links that look like they log out or change something (`/logout`, `/posts/1/delete`), which it lists. Of pages that differ only in an ID or a parameter's value, it visits three. What it fetches goes to Proxy History (tagged **Spider**) and the site map, ready for a site scan. It doesn't run JavaScript, so links a page builds in the browser stay unseen. |
+| **Match & replace** | Regex substitutions applied on the wire, on every host or one: rewrite the request line, a header or the body of outbound requests and inbound responses, or add a header (Content-Length is kept correct). |
 | **Body search** | Filter the history across request/response bodies, not just method/host/path. |
-| **Passive scanner** | Flags security issues from observed traffic (missing CSP/HSTS/X-Content-Type-Options, insecure cookies, permissive CORS, version disclosure, and DOM-XSS source→sink pairs in served JavaScript) without sending any extra requests. |
-| **Site scan** | **Scan targets** in the Scanner tab (or **Scan site** on a host in the Site Map) runs the active scanner over every captured request with parameters on your targets, one at a time, with live progress; the findings appear right below. Forms and other state-changing requests are only included when you tick them, since each probe submits them again; DELETE needs its own opt-in, and query/form/JSON insertion points can be toggled. Tick **Look for stored XSS** and, after the probes, Kanca puts a unique marker in every scanned parameter and reloads the pages you captured: a marker whose tag comes back unescaped is a stored-XSS lead, one that comes back encoded shows where input is stored. The markers stay in the application. Findings carry a triage status (new/confirmed/resolved/false-positive). |
+| **Passive scanner** | Flags security issues from observed traffic (missing CSP/HSTS/X-Content-Type-Options, insecure cookies, permissive CORS, version disclosure, and DOM-XSS source→sink pairs in served JavaScript) without sending any extra requests. An issue seen on many pages is one finding that lists them. |
+| **Site scan** | **Scan targets** in the Scanner tab (or **Scan site** on a host in the Site Map) runs the active scanner over every captured request with parameters on your targets, one at a time, with live progress; the findings appear right below. It takes the latest capture of each, with the freshest cookies, and three of those that differ only in an ID in their path. Forms, links such as `/posts/1/delete` and other state-changing requests are only included when you tick them, since each probe submits them again; DELETE needs its own opt-in, and query/form/JSON insertion points can be toggled. Tick **Look for stored XSS** and, after the probes, Kanca puts a unique marker in every scanned parameter and reloads the pages you captured: a marker whose tag comes back unescaped is a stored-XSS lead, one that comes back encoded shows where input is stored. The markers stay in the application. Findings carry a triage status (new/confirmed/resolved/false-positive), which sticks when the issue is found again. |
 | **Active scanner** | On demand, probes one request's insertion points — query, form-body and JSON-body parameters — for reflected input/XSS, error-based SQL injection, path traversal, open redirect, template injection (SSTI) and CRLF/header injection, restricted to your targets. An opt-in **aggressive** mode adds boolean- and time-based SQLi, time-based command-injection and SSRF checks (these make the target do observable work). Detection-only: every check compares against a baseline and flags a lead to verify by hand — it never attempts exploitation. |
 | **ActiveScan++ checks** | An opt-in port of PortSwigger's [ActiveScan++](https://github.com/PortSwigger/active-scan-plus-plus) (Apache-2.0): tick **ActiveScan++** next to **Active scan** in Proxy History or in the site-scan panel (`plus` for the AI assistant). Per host it looks for exposed files (`/.git/config`, `/server-status`, OAuth/OpenID metadata…), React Server Components RCE (CVE-2025-55182 / CVE-2025-66478) PHP2Shell (CVE-2026-109618 / CVE-2026-109619) and GitLab versions missing the 19.5.1 security release (CVE-2026-110264, read from `/api/v4/version`, which usually needs you signed in); per request, for Host and X-Forwarded-Host header poisoning, servers that answer any Host over HTTP (DNS rebinding), XML input handling, Rails file disclosure (CVE-2019-5418), PHP versions affected by PHP2Shell and Google API keys; per parameter, for Edge Side Includes, suspicious input transformations (quote consumption, arithmetic/EL/Razor evaluation, Unicode normalisation, truncation and case folding…), template and runtime error messages, and SAML messages whose parser accepts a DTD. Basic auth credentials become insertion points too. With **aggressive** also on, a crash probe (ported from [php2shellbt](https://github.com/pentestershell/php2shellbt), MIT) sends a few MiB of malformed multipart to catch PHP2Shell even when `display_errors` is off, by watching for a dead worker. Like the rest of the scanner it only looks for signs: the checks that need an out-of-band server or run code on the target are not ported. |
-| **Save / import / export** | Save a full session (flows, rules, findings, scope) to a project file and reopen it later; export captured traffic as HAR 1.2 and import HAR captures from other tools. |
+| **Save / import / export** | Save a session (requests, WebSocket messages, Repeater tabs, rules, findings, targets) to a project file and reopen it later; Kanca asks before it discards unsaved traffic. Export captured traffic as HAR 1.2, and add HAR captures from other tools to what you have. Targets, rules and settings are remembered between runs; captured traffic is only written to disk when you save it. |
 | **WebSocket support** | `ws://` and `wss://` upgrades are bridged transparently (they used to break, since `Upgrade`/`Connection` are stripped as hop-by-hop for ordinary HTTP) with a live, per-connection frame log — hand-rolled RFC 6455 framing, no dependency. |
 | **AI assistant (MCP)** | Lets [Claude](#ai-assistant-mcp) read captured traffic, send requests and run scans against your targets, and report findings, with secrets masked and every step shown. |
 | **Browser setup** | [Open browser](#one-click-browser) launches a pre-configured, isolated Chrome/Edge/Brave profile where HTTPS works without installing the CA; a [browser extension](#browser-extension) routes your own browser; `http://kanca/` — served by the proxy itself, never forwarded or recorded — offers the root CA for download; and [phones and tablets](#phones-and-tablets) on the same Wi-Fi can be routed through Kanca, with a QR code to their setup page. |
@@ -306,14 +310,20 @@ kanca/                      core module — pure Go standard library, no deps
 │   │                       incl. the ActiveScan++ port
 │   ├── sitemap/            per-host URL path tree built from captured flows
 │   ├── spider/             GET-only crawler that stays on your targets
+│   ├── action/             tells links that change something or log out
+│   ├── shape/              tells URLs that differ only in an ID
 │   ├── scope/              target-scope host matching
 │   ├── mcp/                MCP server for AI assistants (+ stdio bridge)
 │   ├── diff/               line-oriented text diff (repeater response compare)
 │   ├── jwt/                JWT decode/verify/forge (HS256/384/512 and none)
 │   ├── qr/                 QR code encoder for the phone setup page
 │   ├── har/                HAR 1.2 export and import
-│   ├── project/            save/load a session (flows, rules, findings, scope)
-│   └── wordlist/           Intruder payload lists (built-ins + your saved ones)
+│   ├── project/            save/load a session
+│   ├── wordlist/           Intruder payload lists (built-ins + your saved ones)
+│   ├── rawtext/            raw messages as editable text, and back to the same bytes
+│   ├── safefile/           writes files whole or not at all
+│   ├── launcher/           opens a browser that is routed through Kanca
+│   └── trust/              adds the root CA to the macOS trust store, and removes it
 ├── cmd/kanca/              headless CLI runner (no GUI required)
 └── desktop/                separate module — Wails v2 desktop app
     ├── app.go              Go ↔ frontend bindings
@@ -362,9 +372,9 @@ Flags:
 
 ## Desktop app
 
-The GUI is a [Wails v2](https://wails.io) application. You need Go, Node.js and
-the Wails CLI, plus the platform webview dependencies Wails documents
-(e.g. `webkit2gtk` on Linux, WebView2 on Windows).
+The GUI is a [Wails v2](https://wails.io) application. You need Go 1.26 or later,
+Node.js 22.12 or later and the Wails CLI, plus the platform webview dependencies
+Wails documents (e.g. `webkit2gtk` on Linux, WebView2 on Windows).
 
 ```bash
 go install github.com/wailsapp/wails/v2/cmd/wails@latest
@@ -399,17 +409,13 @@ drop/edit paths (`internal/proxy/proxy_test.go`).
 
 ## Roadmap
 
-Shipped recently: request comparer, JWT workbench, finding triage workflow,
-history annotations and filter presets, CSRF PoC generation, Intruder
-pause/resume/delay/extract, `§…§` Intruder positions, DELETE opt-in and
-insertion-point toggles for site scans, richer HAR exports, the
-ActiveScan++ checks, passive DOM-XSS detection, SSRF active-scan checks, a
-wordlist manager for Intruder, phone and tablet setup, a spider, and
-stored-XSS detection in site scans.
+What each version brought is in the
+[release notes](https://github.com/gorkemguler/Kanca/releases).
 
 Possible future work: authentication/session handling helpers (login macros,
 multi-user contexts), crawling pages that build their links in JavaScript,
-and out-of-band (OAST) interaction detection.
+WebSocket messages for the AI assistant, address ranges as targets, and
+out-of-band (OAST) interaction detection.
 
 ## License
 

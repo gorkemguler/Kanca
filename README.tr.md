@@ -51,8 +51,8 @@ Sisteminize uygun dosyayı [son sürümden](https://github.com/gorkemguler/Kanca
 
 | Platform | Dosya | Çalıştırma |
 | --- | --- | --- |
-| macOS (Intel + Apple silicon) | `kanca-macos-universal.zip` | Açın, ilk seferde `kanca.app`'e sağ tık → **Aç** (notarize edilmediği için Gatekeeper bir kez sorar). |
-| Windows (x64) | `kanca-windows-amd64.zip` | Açın ve `kanca.exe`'yi çalıştırın. SmartScreen uyarırsa **Ek bilgi → Yine de çalıştır**'ı seçin. |
+| macOS 13 veya üzeri (Intel + Apple silicon) | `kanca-macos-universal.zip` | Açın, ilk seferde `kanca.app`'e sağ tık → **Aç** (notarize edilmediği için Gatekeeper bir kez sorar). |
+| Windows 10 veya üzeri (x64) | `kanca-windows-amd64.zip` | Açın ve `kanca.exe`'yi çalıştırın. SmartScreen uyarırsa **Ek bilgi → Yine de çalıştır**'ı seçin. |
 | Linux (x64) | `kanca-linux-amd64.tar.gz` | Çıkartın ve `./kanca`'yı çalıştırın (`libgtk-3` ve `libwebkit2gtk-4.0` gerekir). |
 
 Kendiniz derlemek isterseniz [Desktop uygulaması](#desktop-uygulaması) bölümüne bakın.
@@ -237,9 +237,9 @@ açıkları için incele, şüphelendiğin her şeyi doğrula."*
 
 | Araç | Claude'un onunla yapabildiği |
 | --- | --- |
-| `list_flows`, `get_flow` | Yakalanan istekleri listeler ve filtreler; bir isteği ve (çözülmüş) yanıtını okur. |
+| `list_flows`, `get_flow` | Yakalanan istekleri host'a ya da metne göre listeler; bir isteği ve (çözülmüş) yanıtını okur. |
 | `get_sitemap`, `get_scope` | Hedefin yapısını ve neyi test etmeye izinli olduğunu görür. |
-| `list_findings`, `add_finding` | Kanca'nın bulgularını okur, kanıtıyla yeni bulgu kaydeder. |
+| `list_findings`, `add_finding` | Kanca'nın bulgularını host'a ve önem derecesine göre, sizin verdiğiniz kararla birlikte okur; kanıtıyla yeni bulgu kaydeder. |
 | `send_request` | Hedeflerinizden birine ham istek gönderir; istek Proxy History'ye kaydedilir. |
 | `active_scan` | Yakalanmış bir istek üzerinde Kanca'nın aktif tarayıcısını, istenirse ActiveScan++ kontrolleriyle birlikte çalıştırır. |
 
@@ -255,9 +255,11 @@ Güvenlik önlemleri:
 - **Bütçeli.** Oturum başına en fazla 500 istek (aktif tarama istekleri dahil).
   AI erişimini kapatıp açmak yeni bir oturum başlatır.
 - **Gizli bilgiler varsayılan olarak maskeli.** Cookie, token, parola, API
-  anahtarı ve JWT'ler Claude'a `[[KANCA_SECRET_1]]` gibi yer tutucular olarak
-  gider; Claude istek gönderdiğinde Kanca gerçek değerleri geri koyar.
-  Göstermek için **Mask secrets** işaretini kaldırın.
+  anahtarı ve JWT'ler, bir sayfada ya da hata mesajında tekrarlandıkları yerler
+  dahil, Claude'a `[[KANCA_SECRET_1]]` gibi yer tutucular olarak gider; Claude
+  istek gönderdiğinde Kanca gerçek değerleri geri koyar. Maskeleme header, alan
+  ve parametre adlarına bakar; alışılmadık bir ad altındaki gizli bilgi gözden
+  kaçabilir. Hepsini göstermek için **Mask secrets** işaretini kaldırın.
 - **DELETE varsayılan olarak kapalı.** **Allow DELETE requests** işaretlenmeden
   `send_request` ve `active_scan` DELETE isteklerini reddeder; çünkü taramayı
   yeniden çalıştırmak silme işlemini tekrarlar ve gerçek veriyi kaldırabilir.
@@ -276,23 +278,24 @@ Arayüz olmadan, `kanca -scope shop.example -mcp` aynı uç noktayı
 | Özellik | Ne yapar |
 | --- | --- |
 | **Araya giren proxy** | Yerel bir root CA tarafından imzalanmış, anlık üretilen host bazlı sertifikalarla TLS'i sonlandırır; böylece HTTPS trafiği incelenip değiştirilebilir. |
-| **HTTP geçmişi** | Her isteğin/yanıtın her iki tarafının ham baytlarıyla birlikte, aranabilir ve filtrelenebilir şekilde kaydı tutulur. Method ve gizlenecek status kodlarına göre filtreleyin, filtre preset'leri kaydedin, akışlara not ve renkli highlight ekleyin. Herhangi bir akıştan CSRF proof-of-concept formu üretilebilir. |
-| **Interception kuyruğu** | İstekleri (isteğe bağlı olarak yanıtları da) duraklatın, ham baytları düzenleyin, ardından iletin veya düşürün. |
+| **HTTP geçmişi** | Her istek ve yanıt, iki tarafın ham baytlarıyla birlikte kaydedilir: arayın, istediğiniz sütuna göre sıralayın; method'a, gizlenecek status kodlarına ya da yalnızca hedeflerinize göre filtreleyin ve filtre preset'leri kaydedin. Akışlara not ve renkli highlight ekleyin. Herhangi bir akıştan CSRF proof-of-concept formu üretilebilir. En yeni 100.000 istek, 1 GB'a kadar tutulur. |
+| **Interception kuyruğu** | İstekleri (isteğe bağlı olarak yanıtları da) her sitede ya da yalnızca hedeflerinizde duraklatın, düzenleyin, ardından iletin veya düşürün. Yüklenen bir dosyanın çevresindeki metni düzenlemek dosyayı bozmaz; dosya baytı baytına aynı kalır. |
 | **Repeater** | Herhangi bir isteği alın, özgürce değiştirin ve istediğiniz kadar tekrar gönderin — her sekme kendi gönderim geçmişini tutar ve satır bazlı diff, bir yanıtı bir önceki gönderimle karşılaştırır. |
 | **Karşılaştırıcı (Comparer)** | Herhangi iki metni yan yana karşılaştırın: iki yanıt, iki istek veya yapıştırılan payload'lar — iki taraf da geçmişteki bir akıştan tek tıkla yüklenebilir. |
 | **JWT çalışma tezgâhı** | Bir token'ı çözün, payload'unu düzenleyin, yeniden imzalayın (HS256/384/512) ya da `none`'a indirgeyin ve bir secret'a karşı doğrulayın. |
 | **Intruder / fuzzer** | Dört saldırı tipiyle (sniper, battering ram, pitchfork, cluster bomb) otomatik payload enjeksiyonu, eşzamanlılık ve istek-arası gecikme kontrolü, duraklat/devam ettirme, grep-eşleşme vurgulama ve grep-extract ile değer hasadı. Pozisyonlar eşleşen `§` işaretleriyle belirtilir, ör. `/user/§1§` (`FUZZ` anahtar kelimesi isteğe bağlı eski kısayol olarak hâlâ kabul edilir); payload setleri bir listeden, kayıtlı ya da yerleşik bir **wordlist**'ten (payload editöründen yükleyip kaydedip silebilirsiniz; sizinkiler `~/.kanca/wordlists.json`'da durur) veya üretilen sayısal bir aralıktan gelir; her set için işlemciler (URL/base64 encode, büyük/küçük harf, MD5/SHA-1/SHA-256) uygulanabilir. Kombinasyon uzayı güvenlik sınırıyla kesilir. |
 | **Hedefler (Targets)** | **Scanner** sekmesinde belirlenir: test etmeye izinli olduğunuz host'lar (tam eşleşme, üst alan adı veya `*.` joker karakter; adres yapıştırmak da olur). Aktif tarama, site taraması ve AI asistanı bunların dışına dokunmaz; *Only record traffic to targets* seçilmedikçe her site yine kaydedilir. |
-| **Okunabilir gövdeler** | Tarayıcılar Kanca'nın çözemediği `br` ve `zstd` sıkıştırmalarını ister; Kanca sunuculardan yalnızca `gzip` ve `deflate` ister ve bunları görüntüleme, arama, Intruder grep ve tarama için çözer. |
+| **Okunabilir gövdeler** | Tarayıcılar `br` ve `zstd` ister; Kanca sunuculardan yalnızca `gzip` ve `deflate` ister ve bunları görüntüleme, arama, Intruder grep ve tarama için çözer. **Format JSON** sıkışık JSON'u düzenli gösterir; eski karakter setlerindeki (windows-1254, Shift_JIS…) sayfalar da okunabilir metin olarak görünür. |
+| **Dokunulmayan bağlantılar** | Bazı uygulamalar yalnızca kendi sertifikalarını kabul eder ve HTTPS trafikleri kesilince çalışmaz. Proxy History'de böyle bir bağlantının üzerinde **Don't intercept**'e tıklayın ya da host'u **CA / Settings**'teki listeye ekleyin: bağlantıları şifreli olarak geçer, Kanca onları ne okur ne kaydeder. |
 | **Site haritası** | Yakalanan trafik, düz bir günlük yerine host bazlı bir URL yolu ağacı olarak sunulur; böylece hedefin yapısını görebilirsiniz. |
-| **Spider** | Scanner sekmesindeki **Crawl targets** (ya da Site Map'te bir sitenin yanındaki **Crawl**), hedeflerinizdeki linkleri izleyerek ziyaret etmediğiniz sayfaları bulur. Her sitenin kökünden ve yakaladığınız sayfalardan başlar; giriş gerektiren sayfalara ulaşmak için çerezlerinizi gönderir. Yalnızca GET isteği gönderir: linkler, frame'ler, varsayılan değerleriyle GET formları ve `/sitemap.xml`. POST formlarını asla göndermez, logout linklerini ve statik dosyaları atlar, hedeflerinizin dışına çıkmaz. Getirdiği sayfalar Proxy History'ye (**Spider** etiketiyle) ve site haritasına düşer, site taramasına hazır olur. Bir taramada en fazla 200 istek ve yalnızca parametre değerleri farklı en fazla üç URL. JavaScript çalıştırmaz; tarayıcıda oluşturulan linkler görünmez. |
-| **Match & replace** | Hattın üzerinde uygulanan regex değişimleri — giden isteklerin ve gelen yanıtların istek satırını, bir header'ı veya gövdesini yeniden yazın (Content-Length doğru tutulur). |
+| **Spider** | Scanner sekmesindeki **Crawl targets** (ya da Site Map'te bir sitenin yanındaki **Crawl**), hedeflerinizdeki linkleri izleyerek ziyaret etmediğiniz sayfaları bulur; giriş gerektiren sayfalara ulaşmak için çerezlerinizi gönderir. Yakaladığınız sayfaların linklerini, o sayfaları yeniden istemeden okur ve en fazla 200 istek gönderir; yeniden başlattığınızda kaldığı yerden devam eder. Yalnızca GET isteği gönderir: linkler, frame'ler, varsayılan değerleriyle GET formları ve `/sitemap.xml`. POST formlarını asla göndermez, hedeflerinizin dışına çıkmaz; statik dosyaları ve oturumu kapatacak ya da bir şeyi değiştirecek gibi görünen linkleri (`/logout`, `/posts/1/delete`) atlar ve atladıklarını listeler. Yalnızca bir ID'si ya da parametre değeri farklı olan sayfalardan üçünü ziyaret eder. Getirdikleri Proxy History'ye (**Spider** etiketiyle) ve site haritasına düşer, site taramasına hazır olur. JavaScript çalıştırmaz; tarayıcıda oluşturulan linkler görünmez. |
+| **Match & replace** | Hattın üzerinde, her host'ta ya da tek bir host'ta uygulanan regex değişimleri: giden isteklerin ve gelen yanıtların istek satırını, bir header'ını veya gövdesini yeniden yazın ya da yeni bir header ekleyin (Content-Length doğru tutulur). |
 | **Gövde arama** | Sadece method/host/path değil, istek/yanıt gövdelerinde de geçmişi filtreleyin. |
-| **Pasif tarayıcı** | Gözlemlenen trafikten güvenlik sorunlarını işaretler (eksik CSP/HSTS/X-Content-Type-Options, güvensiz cookie'ler, gevşek CORS, sürüm ifşası) — ek bir istek göndermeden. |
-| **Site taraması** | Scanner sekmesindeki **Scan targets** (ya da Site Map'te bir sitenin yanındaki **Scan site**), hedeflerinizde yakalanan parametreli tüm istekleri tek tek aktif tarayıcıdan geçirir ve ilerlemeyi canlı gösterir; bulgular hemen altında listelenir. Formlar ve durumu değiştiren diğer istekler, her prob onları yeniden gönderdiği için yalnızca siz işaretlerseniz dahil edilir; DELETE için ayrı bir opt-in gerekir, query/form/JSON insertion point'leri tek tek açılıp kapatılabilir. **Look for stored XSS** işaretliyse problardan sonra Kanca taranan her parametreye benzersiz bir işaretçi koyar ve yakaladığınız sayfaları yeniden yükler: etiketi kaçışsız dönen işaretçi bir stored-XSS ipucudur, kodlanmış dönen ise girdinin nerede saklanıp gösterildiğini söyler. İşaretçiler uygulamada kalır. Bulgular triyaj durumuna sahiptir (new/confirmed/resolved/false-positive). |
-| **Aktif tarayıcı** | Talep üzerine, tek bir isteğin insertion point'lerini — query, form gövdesi ve JSON gövdesi parametreleri — yansıyan girdi/XSS, hataya dayalı SQL enjeksiyonu, path traversal, open redirect, template enjeksiyonu (SSTI) ve CRLF/header enjeksiyonu için dener; yalnızca hedeflerinizle sınırlı. Opt-in bir **agresif** mod, boolean ve time-based SQLi ile time-based komut enjeksiyonu kontrollerini ekler (bunlar hedefi gözlemlenebilir şekilde çalıştırır). Sadece tespit amaçlıdır: her kontrol bir baseline ile karşılaştırma yapar ve elle doğrulanacak bir ipucu işaretler — asla istismar (exploitation) girişiminde bulunmaz. |
+| **Pasif tarayıcı** | Gözlemlenen trafikten güvenlik sorunlarını işaretler (eksik CSP/HSTS/X-Content-Type-Options, güvensiz cookie'ler, gevşek CORS, sürüm ifşası ve sunulan JavaScript'teki DOM-XSS kaynak→hedef eşleşmeleri) — ek bir istek göndermeden. Birçok sayfada görülen bir sorun, o sayfaları listeleyen tek bir bulgudur. |
+| **Site taraması** | Scanner sekmesindeki **Scan targets** (ya da Site Map'te bir sitenin yanındaki **Scan site**), hedeflerinizde yakalanan parametreli tüm istekleri tek tek aktif tarayıcıdan geçirir ve ilerlemeyi canlı gösterir; bulgular hemen altında listelenir. Her isteğin, çerezleri en taze olan son yakalanan halini kullanır; yalnızca yolundaki bir ID ile ayrılan isteklerden üçünü tarar. Formlar, `/posts/1/delete` gibi linkler ve durumu değiştiren diğer istekler, her prob onları yeniden gönderdiği için yalnızca siz işaretlerseniz dahil edilir; DELETE için ayrı bir opt-in gerekir, query/form/JSON insertion point'leri tek tek açılıp kapatılabilir. **Look for stored XSS** işaretliyse problardan sonra Kanca taranan her parametreye benzersiz bir işaretçi koyar ve yakaladığınız sayfaları yeniden yükler: etiketi kaçışsız dönen işaretçi bir stored-XSS ipucudur, kodlanmış dönen ise girdinin nerede saklanıp gösterildiğini söyler. İşaretçiler uygulamada kalır. Bulgular triyaj durumuna sahiptir (new/confirmed/resolved/false-positive); sorun yeniden bulunduğunda bu durum korunur. |
+| **Aktif tarayıcı** | Talep üzerine, tek bir isteğin insertion point'lerini — query, form gövdesi ve JSON gövdesi parametreleri — yansıyan girdi/XSS, hataya dayalı SQL enjeksiyonu, path traversal, open redirect, template enjeksiyonu (SSTI) ve CRLF/header enjeksiyonu için dener; yalnızca hedeflerinizle sınırlı. Opt-in bir **agresif** mod, boolean ve time-based SQLi, time-based komut enjeksiyonu ve SSRF kontrollerini ekler (bunlar hedefi gözlemlenebilir şekilde çalıştırır). Sadece tespit amaçlıdır: her kontrol bir baseline ile karşılaştırma yapar ve elle doğrulanacak bir ipucu işaretler — asla istismar (exploitation) girişiminde bulunmaz. |
 | **ActiveScan++ kontrolleri** | PortSwigger'ın [ActiveScan++](https://github.com/PortSwigger/active-scan-plus-plus) eklentisinin (Apache-2.0) isteğe bağlı bir uyarlaması: Proxy History'de **Active scan** düğmesinin yanındaki ya da site tarama panelindeki **ActiveScan++** kutusunu işaretleyin (AI asistanı için `plus`). Host başına açıkta kalan dosyalara (`/.git/config`, `/server-status`, OAuth/OpenID metadata…), React Server Components RCE'ye (CVE-2025-55182 / CVE-2025-66478) PHP2Shell'e (CVE-2026-109618 / CVE-2026-109619) ve 19.5.1 güvenlik sürümünden eksik kalan GitLab sürümlerine (CVE-2026-110264; sürüm `/api/v4/version`'dan okunur, bu genelde oturum açmış olmayı gerektirir); istek başına Host ve X-Forwarded-Host header poisoning'e, HTTP üzerinden her Host'a cevap veren sunuculara (DNS rebinding), XML girdi işlemeye, Rails dosya ifşasına (CVE-2019-5418), PHP2Shell'den etkilenen PHP sürümlerine ve Google API anahtarlarına; parametre başına Edge Side Include'lara, şüpheli girdi dönüşümlerine (tırnak yutma, aritmetik/EL/Razor değerlendirme, Unicode normalizasyonu, kırpma ve büyük/küçük harf dönüşümü…), template ve çalışma zamanı hata mesajlarına ve parser'ı DTD kabul eden SAML mesajlarına bakar. Basic auth kimlik bilgileri de insertion point olur. **Aggressive** de açıksa, bir çökme probu ([php2shellbt](https://github.com/pentestershell/php2shellbt)'den, MIT) birkaç MiB'lık bozuk bir multipart gönderip worker'ın ölüp ölmediğine bakarak PHP2Shell'i `display_errors` kapalıyken bile yakalar. Tarayıcının geri kalanı gibi yalnızca belirti arar: bant dışı sunucu gerektiren ya da hedefte kod çalıştıran kontroller alınmamıştır. |
-| **Kaydet / içe-dışa aktar** | Tam bir oturumu (flow'lar, kurallar, bulgular, kapsam) bir proje dosyasına kaydedip sonra tekrar açın; yakalanan trafiği HAR 1.2 olarak dışa aktarın ve başka araçlardan HAR yakalamalarını içe aktarın. |
+| **Kaydet / içe-dışa aktar** | Bir oturumu (istekler, WebSocket mesajları, Repeater sekmeleri, kurallar, bulgular, hedefler) bir proje dosyasına kaydedip sonra yeniden açın; Kanca kaydedilmemiş trafiği silmeden önce sorar. Yakalanan trafiği HAR 1.2 olarak dışa aktarın, başka araçların HAR yakalamalarını elinizdekilere ekleyin. Hedefler, kurallar ve ayarlar sonraki açılışta hatırlanır; yakalanan trafik ise yalnızca siz kaydettiğinizde diske yazılır. |
 | **WebSocket desteği** | `ws://` ve `wss://` upgrade'leri şeffaf biçimde köprülenir (normal HTTP için hop-by-hop olarak `Upgrade`/`Connection` header'ları temizlendiğinden eskiden bu bağlantılar bozulurdu) — canlı, bağlantı başına frame kaydıyla birlikte; sıfırdan yazılmış RFC 6455 framing, harici bağımlılık yok. |
 | **AI asistanı (MCP)** | [Claude](#ai-asistanı-mcp)'un yakalanan trafiği okumasını, hedeflerinize istek gönderip tarama yapmasını ve bulgu raporlamasını sağlar; gizli bilgiler maskelenir, her adım görünür. |
 | **Tarayıcı kurulumu** | [Open browser](#tek-tıkla-tarayıcı), CA kurmadan HTTPS'in çalıştığı, önceden ayarlanmış izole bir Chrome/Edge/Brave profili açar; [tarayıcı eklentisi](#tarayıcı-eklentisi) kendi tarayıcınızı Kanca'ya yönlendirir; proxy'nin kendisinin sunduğu (asla dışarı iletilmeyen ya da kaydedilmeyen) `http://kanca/` sayfası root CA'yı indirmenizi sağlar; aynı Wi-Fi'deki [telefon ve tabletler](#telefonlar-ve-tabletler) de, kurulum sayfalarına giden bir QR koduyla Kanca'ya yönlendirilebilir. |
@@ -317,14 +320,20 @@ kanca/                      çekirdek modül — saf Go standart kütüphanesi, 
 │   │                       ActiveScan++ uyarlaması dahil
 │   ├── sitemap/            yakalanan flow'lardan oluşturulan host bazlı URL yolu ağacı
 │   ├── spider/             hedeflerin dışına çıkmayan, yalnızca GET gönderen tarayıcı (crawler)
+│   ├── action/             bir şeyi değiştiren ya da oturumu kapatan linkleri ayırt eder
+│   ├── shape/              yalnızca bir ID ile ayrılan URL'leri ayırt eder
 │   ├── scope/              hedef host eşleştirme
 │   ├── mcp/                AI asistanları için MCP sunucusu (+ stdio köprüsü)
 │   ├── diff/               satır bazlı metin diff'i (repeater yanıt karşılaştırması)
 │   ├── jwt/                JWT çözme/doğrulama/imzalama (HS256/384/512 ve none)
 │   ├── qr/                 telefon kurulum sayfası için QR kod üretici
 │   ├── har/                HAR 1.2 dışa/içe aktarım
-│   ├── project/            bir oturumu kaydet/yükle (flow'lar, kurallar, bulgular, kapsam)
-│   └── wordlist/           Intruder payload listeleri (yerleşikler + kaydettikleriniz)
+│   ├── project/            bir oturumu kaydet/yükle
+│   ├── wordlist/           Intruder payload listeleri (yerleşikler + kaydettikleriniz)
+│   ├── rawtext/            ham mesajları düzenlenebilir metne, metni aynı baytlara çevirir
+│   ├── safefile/           dosyaları ya tam yazar ya hiç yazmaz
+│   ├── launcher/           Kanca'ya yönlendirilmiş bir tarayıcı açar
+│   └── trust/              root CA'yı macOS güven deposuna ekler ve kaldırır
 ├── cmd/kanca/              GUI gerektirmeyen headless CLI çalıştırıcı
 └── desktop/                ayrı bir modül — Wails v2 desktop uygulaması
     ├── app.go              Go ↔ frontend bağlantıları
@@ -375,10 +384,10 @@ Bayraklar (flags):
 
 ## Desktop uygulaması
 
-GUI bir [Wails v2](https://wails.io) uygulamasıdır. Go, Node.js ve Wails
-CLI'nin yanı sıra Wails'in belgelediği platforma özgü webview
-bağımlılıklarına ihtiyacınız var (ör. Linux'ta `webkit2gtk`, Windows'ta
-WebView2).
+GUI bir [Wails v2](https://wails.io) uygulamasıdır. Go 1.26 veya üzeri,
+Node.js 22.12 veya üzeri ve Wails CLI'nin yanı sıra Wails'in belgelediği
+platforma özgü webview bağımlılıklarına ihtiyacınız var (ör. Linux'ta
+`webkit2gtk`, Windows'ta WebView2).
 
 ```bash
 go install github.com/wailsapp/wails/v2/cmd/wails@latest
@@ -413,17 +422,13 @@ düşürme/düzenleme yolları da dahildir (`internal/proxy/proxy_test.go`).
 
 ## Yol haritası
 
-Son eklenenler: istek karşılaştırıcı, JWT çalışma tezgâhı, bulgu triyaj akışı,
-geçmiş notları ve filtre preset'leri, CSRF PoC üretimi, Intruder
-duraklat/devam/gecikme/extract, `§…§` Intruder pozisyonları, site
-taramalarında DELETE opt-in ve insertion-point anahtarları, zengin
-HAR dışa aktarımları, ActiveScan++ kontrolleri, pasif DOM-XSS tespiti, SSRF aktif tarama kontrolleri,
-Intruder için wordlist yöneticisi, telefon/tablet kurulumu, spider ve
-site taramalarında stored-XSS tespiti.
+Her sürümün getirdikleri
+[sürüm notlarında](https://github.com/gorkemguler/Kanca/releases).
 
 Olası gelecek çalışmalar: kimlik doğrulama/oturum yönetimi yardımcıları
-(giriş makroları, çok kullanıcılı bağlamlar), linklerini JavaScript ile oluşturan sayfaları tarama ile bant dışı (OAST)
-etkileşim tespiti.
+(giriş makroları, çok kullanıcılı bağlamlar), linklerini JavaScript ile
+oluşturan sayfaların taranması, AI asistanı için WebSocket mesajları, hedef
+olarak adres aralıkları ve bant dışı (OAST) etkileşim tespiti.
 
 ## Lisans
 
