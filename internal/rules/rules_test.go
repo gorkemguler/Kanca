@@ -75,3 +75,42 @@ func TestBadRegexpRejected(t *testing.T) {
 		t.Fatal("expected compile error for invalid regexp")
 	}
 }
+
+func TestEmptyMatchAddsAHeader(t *testing.T) {
+	s := NewSet()
+	if _, err := s.Add(Rule{Name: "xff", Enabled: true, Phase: PhaseRequest, Part: PartHeaders, Replace: "X-Forwarded-For: 127.0.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	got := string(s.Apply(PhaseRequest, "x", []byte("POST / HTTP/1.1\r\nHost: x\r\n\r\nbody")))
+	if got != "POST / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 127.0.0.1\r\n\r\nbody" {
+		t.Fatalf("got %q", got)
+	}
+	for _, r := range []Rule{
+		{Name: "no name", Part: PartHeaders, Replace: "just text"},
+		{Name: "two lines", Part: PartHeaders, Replace: "A: 1\r\nB: 2"},
+		{Name: "body", Part: PartBody, Replace: "A: 1"},
+		{Name: "first line", Part: PartFirstLine, Replace: "A: 1"},
+	} {
+		if _, err := s.Add(r); err == nil {
+			t.Errorf("%s: accepted an empty match", r.Name)
+		}
+	}
+}
+
+func TestActive(t *testing.T) {
+	s := NewSet()
+	s.Add(Rule{Name: "on", Enabled: true, Phase: PhaseResponse, Part: PartBody, Match: "a", Host: "example.com"})
+	s.Add(Rule{Name: "off", Phase: PhaseRequest, Part: PartBody, Match: "a"})
+	for _, c := range []struct {
+		phase Phase
+		host  string
+		want  bool
+	}{
+		{PhaseResponse, "example.com", true}, {PhaseResponse, "api.example.com:443", true},
+		{PhaseResponse, "other.com", false}, {PhaseRequest, "example.com", false},
+	} {
+		if got := s.Active(c.phase, c.host); got != c.want {
+			t.Errorf("Active(%s, %s) = %v", c.phase, c.host, got)
+		}
+	}
+}

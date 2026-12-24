@@ -41,7 +41,8 @@ type Rule struct {
 	Enabled bool   `json:"enabled"`
 	Phase   Phase  `json:"phase"`
 	Part    Part   `json:"part"`
-	// Match is a Go regular expression. Replace uses $1/$name expansion.
+	// Match is a Go regular expression. Replace uses $1/$name expansion. A
+	// PartHeaders rule may leave Match empty to add Replace as a new header.
 	Match   string `json:"match"`
 	Replace string `json:"replace"`
 	// Host, when set, limits the rule to hosts that equal it or are a
@@ -51,8 +52,20 @@ type Rule struct {
 	re *regexp.Regexp
 }
 
+// addsHeader reports whether the rule adds a header rather than matching text.
+func (r *Rule) addsHeader() bool {
+	return r.Match == "" && r.Part != PartFirstLine && r.Part != PartBody
+}
+
 // compile prepares the rule's regexp; call after any Match change.
 func (r *Rule) compile() error {
+	if r.addsHeader() {
+		if name, _, ok := strings.Cut(r.Replace, ":"); !ok || strings.TrimSpace(name) == "" || strings.ContainsAny(r.Replace, "\r\n") {
+			return fmt.Errorf("rules: %q has an empty match, which adds a header, so the replacement must look like Name: value", r.Name)
+		}
+		r.re = nil
+		return nil
+	}
 	if r.Match == "" {
 		return fmt.Errorf("rules: %q has an empty match", r.Name)
 	}
@@ -125,18 +138,29 @@ func (s *Set) List() []Rule {
 	return out
 }
 
+// Active reports whether any rule applies to the phase and host. A response
+// can be passed on as it arrives when none does.
+func (s *Set) Active(phase Phase, host string) bool {
+	return len(s.active(phase, host)) > 0
+}
+
+func (s *Set) active(phase Phase, host string) []*Rule {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var active []*Rule
+	for _, r := range s.rules {
+		if r.Enabled && r.Phase == phase && hostAllowed(host, r.Host) {
+			active = append(active, r)
+		}
+	}
+	return active
+}
+
 // Apply runs every enabled rule for the given phase against raw and returns
 // the (possibly) rewritten bytes. host scopes host-limited rules. The input is
 // never mutated; when no rule changes anything the original slice is returned.
 func (s *Set) Apply(phase Phase, host string, raw []byte) []byte {
-	s.mu.RLock()
-	active := make([]*Rule, 0, len(s.rules))
-	for _, r := range s.rules {
-		if r.Enabled && r.Phase == phase && r.re != nil && hostAllowed(host, r.Host) {
-			active = append(active, r)
-		}
-	}
-	s.mu.RUnlock()
+	active := s.active(phase, host)
 	if len(active) == 0 {
 		return raw
 	}
@@ -162,6 +186,9 @@ func applyOne(r *Rule, raw []byte) []byte {
 	if !ok {
 		// No header/body separator: treat the whole thing as head.
 		head, body = raw, nil
+	}
+	if r.addsHeader() {
+		return assemble([]byte(string(head)+"\r\n"+r.Replace), body)
 	}
 	switch r.Part {
 	case PartBody:
