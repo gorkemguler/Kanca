@@ -4,9 +4,12 @@
 //
 // It only ever sends GET requests. It follows links, frames, GET forms (with
 // their default values) and the URLs in /sitemap.xml, never submits POST
-// forms, avoids links that look like they log out, and never leaves the hosts
-// Include accepts. It doesn't run JavaScript, so pages that build their links
-// in the browser stay unseen. Use it only on sites you're allowed to test.
+// forms, leaves out links that look like they log out or change something
+// (/posts/1/delete), and never leaves the hosts Include accepts. Pages that were
+// captured already aren't fetched again: it reads their links from what was
+// recorded, so that crawling a site again goes on from there. It doesn't run
+// JavaScript, so pages that build their links in the browser stay unseen. Use
+// it only on sites you're allowed to test.
 package spider
 
 import (
@@ -15,25 +18,30 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/gorkemguler/kanca/internal/action"
 	"github.com/gorkemguler/kanca/internal/proxy"
+	"github.com/gorkemguler/kanca/internal/shape"
 )
 
 // Highlight and Comment mark the spider's flows in Proxy History.
 const (
-	Highlight = "spider"
+	Highlight = proxy.BySpider
 	Comment   = "Found by the spider"
 )
 
 // Config describes one crawl.
 type Config struct {
-	// Seeds are absolute URLs to start from, typically pages already
-	// captured on the target.
+	// Seeds are absolute URLs to fetch first, typically the root of each site.
 	Seeds []string
+	// Captured are exchanges recorded on the target, each URL's latest first.
+	// Unless they are seeds, they aren't fetched again, but their links are
+	// followed, in this order.
+	Captured []*proxy.Flow
 	// Include reports whether an authority (host:port, as flows record it)
 	// may be crawled. Links to anywhere else are not followed.
 	Include func(authority string) bool
@@ -42,7 +50,7 @@ type Config struct {
 	// nil result, sends no extra headers.
 	Headers func(authority string) http.Header
 	// MaxPages caps the requests sent (default 200), MaxDepth how many links
-	// away from a seed the crawl goes (default 5).
+	// away from a seed or captured page the crawl goes (default 5).
 	MaxPages int
 	MaxDepth int
 	// Delay waits between requests (default none).
@@ -70,21 +78,18 @@ type Result struct {
 	// Fetched counts requests sent; Errors those that failed to connect.
 	Fetched int `json:"fetched"`
 	Errors  int `json:"errors"`
-	// Pages counts distinct URLs the crawl reached, seeds included.
+	// Pages counts the URLs it found that weren't captured before, and Left
+	// those of them it didn't get to.
 	Pages int `json:"pages"`
+	Left  int `json:"left"`
+	// Skipped are the links left out because following them looks like it would
+	// log out or change something.
+	Skipped []string `json:"skipped"`
 	// Stopped is true when ctx was cancelled or BeforeSend said no; Capped
-	// when MaxPages ran out with pages still queued.
+	// when MaxPages ran out with something left to fetch.
 	Stopped bool `json:"stopped"`
 	Capped  bool `json:"capped"`
 }
-
-// maxPerShape is how many URLs that differ only in their parameter values (a
-// calendar, a paginated list, a session id in the path's query) are fetched,
-// so a crawl doesn't spend its budget walking one endless series.
-const maxPerShape = 3
-
-// logoutRe matches links that would end the session the crawl relies on.
-var logoutRe = regexp.MustCompile(`(?i)(log|sign)[-_ ]?(out|off)`)
 
 // staticExt are files with no links to follow and nothing to scan.
 var staticExt = map[string]bool{
@@ -97,9 +102,18 @@ var staticExt = map[string]bool{
 type item struct {
 	url   *url.URL
 	depth int
+	// guess marks an address that is tried although no page mentions it.
+	guess bool
 }
 
-// Run crawls until the queue empties, a cap is reached or ctx ends.
+// captured is a page whose links are read from what was recorded.
+type captured struct {
+	url  *url.URL
+	flow *proxy.Flow
+}
+
+// Run crawls until there is nothing left to follow, a cap is reached or ctx
+// ends.
 func Run(ctx context.Context, cfg Config) Result {
 	if cfg.MaxPages <= 0 {
 		cfg.MaxPages = 200
@@ -108,13 +122,54 @@ func Run(ctx context.Context, cfg Config) Result {
 		cfg.MaxDepth = 5
 	}
 	c := &crawler{
-		cfg:    cfg,
-		sender: proxy.NewSender(proxy.SenderConfig{InsecureUpstream: cfg.InsecureUpstream}),
-		seen:   map[string]bool{},
-		shapes: map[string]int{},
+		cfg:      cfg,
+		sender:   proxy.NewSender(proxy.SenderConfig{InsecureUpstream: cfg.InsecureUpstream, KeepAlive: true}),
+		queues:   make([][]item, cfg.MaxDepth+1),
+		seen:     map[string]bool{},
+		captured: map[string]bool{},
+		shapes:   map[string]int{},
 	}
-	origins := map[string]bool{}
-	for _, s := range cfg.Seeds {
+	defer c.sender.Close()
+	c.run(ctx)
+	for _, q := range c.queues {
+		for _, it := range q {
+			if !it.guess && !c.captured[it.url.String()] {
+				c.res.Left++
+			}
+		}
+	}
+	return c.res
+}
+
+type crawler struct {
+	cfg    Config
+	sender *proxy.Sender
+	// queues holds what is still to be fetched by its depth: the fewer links
+	// away, the earlier.
+	queues [][]item
+	// unread are the captured pages whose links weren't looked at yet.
+	unread   []captured
+	seen     map[string]bool // URLs queued or left out
+	captured map[string]bool
+	shapes   map[string]int
+	res      Result
+}
+
+func (c *crawler) run(ctx context.Context) {
+	for _, f := range c.cfg.Captured {
+		u, err := url.Parse(f.URL)
+		if err != nil {
+			continue
+		}
+		normalize(u)
+		if key := u.String(); c.allowed(u) && !c.captured[key] {
+			c.captured[key] = true
+			c.shapes[shapeKey(u)]++
+			c.unread = append(c.unread, captured{u, f})
+		}
+	}
+	var origins []string
+	for _, s := range c.cfg.Seeds {
 		u, err := url.Parse(s)
 		if err != nil {
 			continue
@@ -124,58 +179,65 @@ func Run(ctx context.Context, cfg Config) Result {
 			continue
 		}
 		c.enqueue(u, 0)
-		origins[u.Scheme+"://"+u.Host] = true
+		if o := u.Scheme + "://" + u.Host; !slices.Contains(origins, o) {
+			origins = append(origins, o)
+		}
 	}
 	// Sitemaps list pages that nothing links to.
-	sorted := make([]string, 0, len(origins))
-	for o := range origins {
-		sorted = append(sorted, o)
-	}
-	sort.Strings(sorted)
-	for _, o := range sorted {
-		if u, err := url.Parse(o + "/sitemap.xml"); err == nil {
-			c.enqueue(u, 1)
+	for _, o := range origins {
+		u, err := url.Parse(o + "/sitemap.xml")
+		if key := o + "/sitemap.xml"; err == nil && !c.seen[key] && !c.captured[key] {
+			c.seen[key] = true
+			c.queues[1] = append(c.queues[1], item{url: u, depth: 1, guess: true})
 		}
 	}
 
-	for len(c.queue) > 0 {
+	for {
 		if ctx.Err() != nil {
 			c.res.Stopped = true
-			break
+			return
 		}
-		if c.res.Fetched >= cfg.MaxPages {
+		depth := slices.IndexFunc(c.queues, func(q []item) bool { return len(q) > 0 })
+		if len(c.unread) > 0 && (depth < 0 || depth > 1) {
+			// Unlike fetching a page, reading a captured one costs the target
+			// nothing, so it is put off only for pages that are as close.
+			p := c.unread[0]
+			c.unread = c.unread[1:]
+			if !c.seen[p.url.String()] {
+				c.follow(p.url, p.flow, 0)
+			}
+			continue
+		}
+		if depth < 0 {
+			return
+		}
+		if c.res.Fetched >= c.cfg.MaxPages {
 			c.res.Capped = true
-			break
+			return
 		}
-		it := c.queue[0]
-		c.queue = c.queue[1:]
-		if c.res.Fetched > 0 && cfg.Delay > 0 {
+		if c.res.Fetched > 0 && c.cfg.Delay > 0 {
 			select {
 			case <-ctx.Done():
 				c.res.Stopped = true
-				return c.res
-			case <-time.After(cfg.Delay):
+				return
+			case <-time.After(c.cfg.Delay):
 			}
 		}
-		if cfg.BeforeSend != nil && !cfg.BeforeSend() {
+		if c.cfg.BeforeSend != nil && !c.cfg.BeforeSend() {
 			c.res.Stopped = true
-			break
+			return
 		}
+		it := c.queues[depth][0]
+		c.queues[depth] = c.queues[depth][1:]
 		c.fetch(ctx, it)
-		if cfg.OnProgress != nil {
-			cfg.OnProgress(Progress{Fetched: c.res.Fetched, Queued: len(c.queue), Current: it.url.String()})
+		if c.cfg.OnProgress != nil {
+			queued := 0
+			for _, q := range c.queues {
+				queued += len(q)
+			}
+			c.cfg.OnProgress(Progress{Fetched: c.res.Fetched, Queued: queued, Current: it.url.String()})
 		}
 	}
-	return c.res
-}
-
-type crawler struct {
-	cfg    Config
-	sender *proxy.Sender
-	queue  []item
-	seen   map[string]bool
-	shapes map[string]int
-	res    Result
 }
 
 func (c *crawler) allowed(u *url.URL) bool {
@@ -219,10 +281,17 @@ func headerHost(u *url.URL) string {
 	return u.Hostname()
 }
 
-// enqueue adds u unless it was seen, is out of scope, is a static file, looks
-// like a logout, or its shape has had its share.
-func (c *crawler) enqueue(u *url.URL, depth int) {
+// link queues a link found on a page, unless what it leads to was captured.
+func (c *crawler) link(u *url.URL, depth int) {
 	normalize(u)
+	if !c.captured[u.String()] {
+		c.enqueue(u, depth)
+	}
+}
+
+// enqueue adds u unless it was seen, is out of scope, is a static file, looks
+// like it does something, or enough others have its shape.
+func (c *crawler) enqueue(u *url.URL, depth int) {
 	if depth > c.cfg.MaxDepth || !c.allowed(u) {
 		return
 	}
@@ -230,27 +299,35 @@ func (c *crawler) enqueue(u *url.URL, depth int) {
 	if c.seen[key] {
 		return
 	}
-	if staticExt[strings.ToLower(path.Ext(u.Path))] || logoutRe.MatchString(u.Path+"?"+u.RawQuery) {
+	if staticExt[strings.ToLower(path.Ext(u.Path))] {
 		return
 	}
-	shape := shapeKey(u)
-	if c.shapes[shape] >= maxPerShape {
+	if action.EndsSession(u) || action.Changes(u) {
+		c.seen[key] = true
+		c.res.Skipped = append(c.res.Skipped, key)
+		return
+	}
+	s := shapeKey(u)
+	if c.shapes[s] >= shape.Max {
 		return
 	}
 	c.seen[key] = true
-	c.shapes[shape]++
-	c.res.Pages++
-	c.queue = append(c.queue, item{url: u, depth: depth})
+	c.shapes[s]++
+	if !c.captured[key] {
+		c.res.Pages++
+	}
+	c.queues[depth] = append(c.queues[depth], item{url: u, depth: depth})
 }
 
-// shapeKey is the URL without its parameter values.
+// shapeKey is the URL without the IDs in its path and its parameter values: of
+// a calendar, a paginated list or a catalogue, a few pages are enough.
 func shapeKey(u *url.URL) string {
 	names := make([]string, 0, len(u.Query()))
 	for k := range u.Query() {
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	return strings.ToLower(u.Scheme+"://"+u.Host) + u.Path + "?" + strings.Join(names, "&")
+	return strings.ToLower(u.Scheme+"://"+u.Host) + shape.Path(u.Path) + "?" + strings.Join(names, "&")
 }
 
 // hopHeaders aren't copied from the captured request: they describe that
@@ -284,33 +361,30 @@ func (c *crawler) fetch(ctx context.Context, it item) {
 		return
 	}
 
-	if f.StatusCode >= 300 && f.StatusCode < 400 {
-		if loc := f.Response.Headers.Get("Location"); loc != "" {
-			if next, err := it.url.Parse(loc); err == nil {
-				c.enqueue(next, it.depth+1)
-			}
+	c.follow(it.url, f, it.depth)
+}
+
+// follow queues what the answer from u leads to.
+func (c *crawler) follow(u *url.URL, f *proxy.Flow, depth int) {
+	add := func(ref string) {
+		if next, err := u.Parse(ref); err == nil {
+			c.link(next, depth+1)
 		}
-		return
+	}
+	if loc := f.Response.Headers.Get("Location"); loc != "" && f.StatusCode >= 300 && f.StatusCode < 400 {
+		add(loc)
 	}
 	if f.StatusCode != http.StatusOK {
 		return
 	}
-	body := f.Response.DecodedBodyString()
-	if path.Base(it.url.Path) == "sitemap.xml" {
-		for _, s := range sitemapURLs(body) {
-			if u, err := url.Parse(s); err == nil {
-				c.enqueue(u, it.depth)
-			}
+	if strings.EqualFold(path.Ext(u.Path), ".xml") {
+		// A sitemap, or an index of sitemaps.
+		for _, s := range sitemapURLs(f.Response.DecodedBodyString()) {
+			add(s)
 		}
-		return
-	}
-	ct := strings.ToLower(f.Response.Headers.Get("Content-Type"))
-	if !strings.Contains(ct, "html") {
-		return
-	}
-	for _, s := range extract(it.url, body) {
-		if u, err := url.Parse(s); err == nil {
-			c.enqueue(u, it.depth+1)
+	} else if strings.Contains(strings.ToLower(f.Response.Headers.Get("Content-Type")), "html") {
+		for _, s := range extract(u, f.Response.DecodedBodyString()) {
+			add(s)
 		}
 	}
 }

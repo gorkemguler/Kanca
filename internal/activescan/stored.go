@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"regexp"
 	"strings"
 
+	"github.com/gorkemguler/kanca/internal/action"
 	"github.com/gorkemguler/kanca/internal/proxy"
 	"github.com/gorkemguler/kanca/internal/scanner"
 )
@@ -25,7 +27,8 @@ type StoredConfig struct {
 	// ones a site scan probes. State-changing ones store the most.
 	Inject []*proxy.Flow
 	// Check are the pages fetched afterwards to find the markers: typically
-	// the GET pages captured on the targets.
+	// the GET pages captured on the targets. Those whose URL looks like it logs
+	// out or changes something are left out.
 	Check []*proxy.Flow
 	// MaxInjections and MaxChecks cap the requests of each phase (default 200).
 	MaxInjections int
@@ -72,7 +75,8 @@ func StoredXSS(ctx context.Context, cfg StoredConfig) []scanner.Finding {
 	if cfg.MaxChecks <= 0 {
 		cfg.MaxChecks = 200
 	}
-	sender := proxy.NewSender(proxy.SenderConfig{InsecureUpstream: cfg.InsecureUpstream})
+	sender := proxy.NewSender(proxy.SenderConfig{InsecureUpstream: cfg.InsecureUpstream, KeepAlive: true})
+	defer sender.Close()
 	refused := false
 	send := func(raw []byte, scheme, host string) *proxy.Flow {
 		if cfg.BeforeSend != nil && !cfg.BeforeSend() {
@@ -98,7 +102,7 @@ func StoredXSS(ctx context.Context, cfg StoredConfig) []scanner.Finding {
 	var jobs []job
 collect:
 	for _, f := range cfg.Inject {
-		req, err := proxy.ParseRawRequest(f.Request.Raw, f.Scheme, f.Host)
+		req, err := proxy.ParseRawRequest(wholeAnswer(f.Request.Raw), f.Scheme, f.Host)
 		if err != nil {
 			continue
 		}
@@ -131,10 +135,14 @@ collect:
 		if len(checks) >= cfg.MaxChecks {
 			break
 		}
-		if !seen[c.URL] {
-			seen[c.URL] = true
-			checks = append(checks, c)
+		if seen[c.URL] {
+			continue
 		}
+		seen[c.URL] = true
+		if u, err := url.Parse(c.URL); err == nil && (action.EndsSession(u) || action.Changes(u)) {
+			continue
+		}
+		checks = append(checks, c)
 	}
 	var findings []scanner.Finding
 	reported := map[string]bool{}
@@ -143,7 +151,7 @@ collect:
 			break
 		}
 		progress("check", i, len(checks), c.Method+" "+c.Path)
-		f := send(c.Request.Raw, c.Scheme, c.Host)
+		f := send(wholeAnswer(c.Request.Raw), c.Scheme, c.Host)
 		if f == nil {
 			continue
 		}

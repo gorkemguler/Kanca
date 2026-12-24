@@ -2,37 +2,124 @@ package spider
 
 import (
 	"html"
+	"iter"
 	"net/url"
 	"regexp"
 	"strings"
 )
 
-// The spider reads links out of HTML without a full parser: it scans tags,
-// tolerating attribute values that hold '>' inside quotes, and skips what
-// browsers don't treat as markup (comments, script and style bodies).
+// tag is a start or end tag of an HTML page.
+type tag struct {
+	name  string // lower-case
+	end   bool
+	attrs map[string]string // only of the tags in leads
+}
 
-var (
-	commentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
-	rawTextRe = regexp.MustCompile(`(?is)<(script|style)\b[^>]*>.*?</(script|style)\s*>`)
-	tagRe     = regexp.MustCompile(`(?is)<(/?)([a-z][a-z0-9]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>`)
-	attrRe    = regexp.MustCompile("(?s)([^\\s\"'=<>/`]+)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+)))?")
-)
+// leads are the tags whose attributes extract looks at.
+var leads = map[string]bool{
+	"base": true, "a": true, "area": true, "iframe": true, "frame": true,
+	"form": true, "input": true, "textarea": true, "select": true,
+}
+
+// holdsText are the elements in which a '<' doesn't begin a tag.
+var holdsText = map[string]bool{"script": true, "style": true, "textarea": true, "title": true}
+
+const space = " \t\r\n\f"
+
+// tags yields the tags of a page as browsers read them: attribute values may
+// contain '>', comments and scripts have no tags in them, and a tag that isn't
+// finished doesn't count.
+func tags(s string) iter.Seq[tag] {
+	return func(yield func(tag) bool) {
+		for {
+			_, rest, ok := strings.Cut(s, "<")
+			if !ok {
+				return
+			}
+			s = rest
+			if strings.HasPrefix(s, "!--") {
+				_, s, _ = strings.Cut(s[1:], "-->") // <!--> is a comment, too
+				continue
+			}
+			var t tag
+			s, t.end = strings.CutPrefix(s, "/")
+			n := strings.IndexAny(s, space+"/>")
+			if n <= 0 || !letter(s[0]) {
+				continue
+			}
+			t.name = strings.ToLower(s[:n])
+			if s, ok = t.readAttrs(s[n:]); !ok || !yield(t) {
+				return
+			}
+			if holdsText[t.name] && !t.end {
+				s = s[endOfText(s, t.name):]
+			}
+		}
+	}
+}
+
+func letter(c byte) bool { return 'a' <= c|0x20 && c|0x20 <= 'z' }
+
+// readAttrs reads t's attributes from s, which begins after its name, and
+// returns what follows the tag. ok is false if the page ends within it.
+func (t *tag) readAttrs(s string) (rest string, ok bool) {
+	for {
+		s = strings.TrimLeft(s, space+"/")
+		if s == "" {
+			return "", false
+		}
+		if s[0] == '>' {
+			return s[1:], true
+		}
+		n := strings.IndexAny(s[1:], space+"/>=") + 1
+		if n == 0 {
+			return "", false
+		}
+		name, value := s[:n], ""
+		s = strings.TrimLeft(s[n:], space)
+		if strings.HasPrefix(s, "=") {
+			s = strings.TrimLeft(s[1:], space)
+			quote, stop := 0, space+">"
+			if s != "" && (s[0] == '"' || s[0] == '\'') {
+				quote, stop = 1, s[:1]
+			}
+			end := strings.IndexAny(s[quote:], stop)
+			if end < 0 {
+				return "", false
+			}
+			value, s = s[quote:quote+end], s[end+2*quote:]
+		}
+		if !leads[t.name] || t.end {
+			continue
+		}
+		if t.attrs == nil {
+			t.attrs = map[string]string{}
+		}
+		name = strings.ToLower(name)
+		if _, twice := t.attrs[name]; !twice {
+			t.attrs[name] = html.UnescapeString(value)
+		}
+	}
+}
+
+// endOfText returns where the text of the element called name ends in s.
+func endOfText(s, name string) int {
+	for i := 0; ; {
+		n := strings.Index(s[i:], "</")
+		if n < 0 {
+			return len(s)
+		}
+		i += n
+		if after := s[i+2:]; len(after) >= len(name) && strings.EqualFold(after[:len(name)], name) {
+			return i
+		}
+		i += 2
+	}
+}
 
 // placeholder fills form fields that have no value of their own, so the
 // parameter is still sent and becomes something to scan.
 const placeholder = "kanca"
-
-func attrs(s string) map[string]string {
-	out := map[string]string{}
-	for _, m := range attrRe.FindAllStringSubmatch(s, -1) {
-		name := strings.ToLower(m[1])
-		if _, dup := out[name]; dup {
-			continue // the first occurrence wins, as in browsers
-		}
-		out[name] = html.UnescapeString(m[2] + m[3] + m[4])
-	}
-	return out
-}
 
 // form collects one <form>'s fields until its closing tag.
 type form struct {
@@ -46,9 +133,6 @@ type form struct {
 // forms are left alone, since submitting them can change state. base is the
 // page's own URL; a <base href> overrides it.
 func extract(base *url.URL, body string) []string {
-	body = commentRe.ReplaceAllString(body, "")
-	body = rawTextRe.ReplaceAllString(body, "")
-
 	var out []string
 	add := func(ref string) {
 		if u := resolve(base, ref); u != "" {
@@ -69,15 +153,15 @@ func extract(base *url.URL, body string) []string {
 		cur = nil
 	}
 
-	for _, m := range tagRe.FindAllStringSubmatch(body, -1) {
-		closing, name, a := m[1] == "/", strings.ToLower(m[2]), attrs(m[3])
-		if closing {
-			if name == "form" {
+	for t := range tags(body) {
+		if t.end {
+			if t.name == "form" {
 				finish()
 			}
 			continue
 		}
-		switch name {
+		a := t.attrs
+		switch t.name {
 		case "base":
 			if href, ok := a["href"]; ok {
 				if u, err := base.Parse(strings.TrimSpace(href)); err == nil {

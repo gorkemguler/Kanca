@@ -129,3 +129,25 @@ func TestStoredXSSNothingToCheck(t *testing.T) {
 		t.Fatalf("no check pages, no findings: %+v", found)
 	}
 }
+
+// The pages are reloaded with the user's cookies, so one whose URL does
+// something must not be.
+func TestStoredXSSDoesNotReloadActions(t *testing.T) {
+	srv, _, _ := guestbook(t)
+	search := captured(t, srv, "GET /search?q=socks HTTP/1.1\r\nHost: HOST\r\n\r\n")
+	logout := captured(t, srv, "GET /logout HTTP/1.1\r\nHost: HOST\r\n\r\n")
+	remove := captured(t, srv, "GET /posts/3/delete HTTP/1.1\r\nHost: HOST\r\n\r\n")
+	book := captured(t, srv, "GET /book HTTP/1.1\r\nHost: HOST\r\n\r\n")
+	var reloaded []string
+	StoredXSS(context.Background(), StoredConfig{
+		Inject: []*proxy.Flow{search}, Check: []*proxy.Flow{logout, remove, book},
+		OnProgress: func(p StoredProgress) {
+			if p.Phase == "check" {
+				reloaded = append(reloaded, p.Current)
+			}
+		},
+	})
+	if len(reloaded) != 1 || reloaded[0] != "GET /book" {
+		t.Fatalf("reloaded %q, want only the guest book", reloaded)
+	}
+}

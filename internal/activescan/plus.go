@@ -91,7 +91,7 @@ func (r *runner) clone() *http.Request {
 
 // sendReq sends req with body to the scanned host.
 func (r *runner) sendReq(req *http.Request, body []byte) *proxy.Flow {
-	return r.dispatch(proxy.SerializeRequest(req, body), false)
+	return r.dispatch(proxy.SerializeRequest(req, body))
 }
 
 // get fetches path on the scanned host as a GET without a body. The base

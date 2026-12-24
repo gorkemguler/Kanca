@@ -15,6 +15,7 @@
 package activescan
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -41,6 +43,9 @@ type Config struct {
 	MaxParams int
 	// InsecureUpstream mirrors the proxy's interception posture.
 	InsecureUpstream bool
+	// Sender sends the probes. A site scan shares one between its runs, so
+	// they reuse connections too. Nil makes one for this run.
+	Sender *proxy.Sender
 	// Aggressive enables boolean/time-based SQLi and time-based command-injection
 	// probes. These cause the target to do measurable work (e.g. a bounded sleep)
 	// and are therefore opt-in.
@@ -67,6 +72,19 @@ type Config struct {
 	// baseline included; returning false skips that request. It lets callers
 	// count requests against a budget.
 	BeforeSend func() bool
+}
+
+var cacheHeaders = regexp.MustCompile(`(?im)^(If-None-Match|If-Modified-Since|If-Range|Range):.*\r?\n`)
+
+// wholeAnswer returns raw, a captured request, without the headers by which a
+// browser asks for a page only if it has changed, or for a part of a file. The
+// answer to those is empty or cut, so there is nothing to compare probes with.
+// In requests other than GET and HEAD they mean something else.
+func wholeAnswer(raw []byte) []byte {
+	if !bytes.HasPrefix(raw, []byte("GET ")) && !bytes.HasPrefix(raw, []byte("HEAD ")) {
+		return raw
+	}
+	return cacheHeaders.ReplaceAll(raw, nil)
 }
 
 // filterPoints drops insertion points the caller opted out of. The result is
@@ -147,12 +165,17 @@ func Run(ctx context.Context, cfg Config) ([]scanner.Finding, error) {
 	if cfg.TimeDelay <= 0 {
 		cfg.TimeDelay = 3 * time.Second
 	}
+	cfg.Raw = wholeAnswer(cfg.Raw)
 	baseReq, err := proxy.ParseRawRequest(cfg.Raw, cfg.Scheme, cfg.Host)
 	if err != nil {
 		return nil, fmt.Errorf("activescan: parse base request: %w", err)
 	}
 	baseBody := readBody(baseReq)
-	sender := proxy.NewSender(proxy.SenderConfig{InsecureUpstream: cfg.InsecureUpstream})
+	sender := cfg.Sender
+	if sender == nil {
+		sender = proxy.NewSender(proxy.SenderConfig{InsecureUpstream: cfg.InsecureUpstream, KeepAlive: true})
+		defer sender.Close()
+	}
 
 	// Baseline response, used to avoid reporting signals that are always present
 	// regardless of input, and as the reference for timing/differential checks.
@@ -235,13 +258,12 @@ func (r *runner) addAt(sev scanner.Severity, title, detail, url string) {
 // send issues one probe against an insertion point and returns the flow, or nil
 // on a transport error.
 func (r *runner) send(ip insertionPoint, value string) *proxy.Flow {
-	return r.dispatch(ip.build(value), false)
+	return r.dispatch(ip.build(value))
 }
 
-// dispatch sends raw to the scanned host, within the request budget, and
-// returns the flow, or nil on a transport error. pinned keeps the connection on
-// the scanned host whatever the Host header says.
-func (r *runner) dispatch(raw []byte, pinned bool) *proxy.Flow {
+// dispatch sends raw to the scanned host, whatever its Host header says, within
+// the request budget, and returns the flow, or nil on a transport error.
+func (r *runner) dispatch(raw []byte) *proxy.Flow {
 	if r.cfg.BeforeSend != nil && !r.cfg.BeforeSend() {
 		return nil
 	}
@@ -259,7 +281,7 @@ func (r *runner) sendRaw(ip insertionPoint, encoded string) *proxy.Flow {
 	if ip.buildRaw == nil {
 		return nil
 	}
-	return r.dispatch(ip.buildRaw(encoded), false)
+	return r.dispatch(ip.buildRaw(encoded))
 }
 
 func (r *runner) checkReflection(ip insertionPoint) {

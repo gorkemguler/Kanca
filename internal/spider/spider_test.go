@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -47,11 +48,13 @@ func newSite(t *testing.T) *site {
 <form action="/contact" method="post"><input name="email"></form>
 <!-- <a href="/in-comment"> -->`)
 	})
-	mux.HandleFunc("/about", func(w http.ResponseWriter, r *http.Request) { page(w, `<a href="/deep/1">deeper</a>`) })
+	mux.HandleFunc("/about", func(w http.ResponseWriter, r *http.Request) { page(w, `<a href="/deep/l1">deeper</a>`) })
 	mux.HandleFunc("/deep/", func(w http.ResponseWriter, r *http.Request) {
 		var n int
-		fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/deep/"), "%d", &n)
-		page(w, fmt.Sprintf(`<a href="/deep/%d">deeper</a>`, n+1))
+		fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/deep/l"), "%d", &n)
+		if n < 9 {
+			page(w, fmt.Sprintf(`<a href="/deep/l%d">deeper</a>`, n+1))
+		}
 	})
 	mux.HandleFunc("/old", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/new", http.StatusFound) })
 	mux.HandleFunc("/sitemap.xml", func(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +130,7 @@ func TestCrawlFollowsLinksWithinScope(t *testing.T) {
 
 	for _, want := range []string{
 		"/", "/about", "/products?id=1", "/products?id=2", "/products?id=3",
-		"/frame", "/search?cat=all&q=kanca", "/old", "/new", "/sitemap.xml", "/unlinked", "/deep/1",
+		"/frame", "/search?cat=all&q=kanca", "/old", "/new", "/sitemap.xml", "/unlinked", "/deep/l1",
 	} {
 		if s.count(want) != 1 {
 			t.Errorf("%s fetched %d times, want once", want, s.count(want))
@@ -139,7 +142,7 @@ func TestCrawlFollowsLinksWithinScope(t *testing.T) {
 		"/contact",        // a POST form
 		"/style.css",      // static
 		"/in-comment",     // not a link
-		"/deep/2",         // beyond MaxDepth
+		"/deep/l2",        // beyond MaxDepth
 	} {
 		if s.count(never) != 0 {
 			t.Errorf("%s should not have been fetched", never)
@@ -189,9 +192,78 @@ func TestCrawlCaps(t *testing.T) {
 
 	s2 := newSite(t)
 	crawl(t, s2, func(c *Config) { c.Seeds = []string{s2.URL + "/about"}; c.MaxDepth = 3 })
-	// /about -> /deep/1 -> /deep/2 -> /deep/3 is three links away.
-	if s2.count("/deep/3") != 1 || s2.count("/deep/4") != 0 {
-		t.Fatalf("MaxDepth 3 from /about should reach /deep/3 but not /deep/4: %v", s2.fetched())
+	// /about -> /deep/l1 -> /deep/l2 -> /deep/l3 is three links away.
+	if s2.count("/deep/l3") != 1 || s2.count("/deep/l4") != 0 {
+		t.Fatalf("MaxDepth 3 from /about should reach /deep/l3 but not /deep/l4: %v", s2.fetched())
+	}
+}
+
+// A crawl that ran into its cap can be continued: what was captured isn't
+// fetched again, but its links are followed.
+func TestCrawlGoesOnWhereTheLastOneEnded(t *testing.T) {
+	s := newSite(t)
+	var captured []*proxy.Flow // the latest first
+	again := func(max int) Result {
+		res, flows := crawl(t, s, func(c *Config) { c.MaxPages, c.MaxDepth, c.Captured = max, 2, captured })
+		for _, f := range flows {
+			captured = slices.Insert(captured, 0, f)
+		}
+		return res
+	}
+	first := again(4)
+	if !first.Capped || first.Left == 0 || first.Pages != first.Left+first.Fetched-1 { // -1: the sitemap was a guess
+		t.Fatalf("first crawl: %+v", first)
+	}
+	for i := 0; ; i++ {
+		res := again(4)
+		if !res.Capped && res.Left != 0 {
+			t.Errorf("not capped, yet %d are left", res.Left)
+		}
+		if res.Pages == 0 {
+			break
+		}
+		if i == 20 {
+			t.Fatal("it never gets to the end")
+		}
+	}
+	for path, n := range s.hits {
+		if n != 1 && path != "/" {
+			t.Errorf("%s was fetched %d times", path, n)
+		}
+	}
+	for _, want := range []string{"/about", "/deep/l1", "/deep/l9", "/new", "/unlinked", "/products?id=3"} {
+		if s.count(want) != 1 {
+			t.Errorf("%s wasn't found", want)
+		}
+	}
+	before := s.count("/")
+	if res := again(4); res.Fetched != 1 || res.Pages != 0 || s.count("/") != before+1 {
+		t.Errorf("with everything captured, only the start should be asked for again: %+v", res)
+	}
+}
+
+// Of pages that differ only in an ID, a few are enough.
+func TestCrawlDoesNotWalkThroughACatalogue(t *testing.T) {
+	var mu sync.Mutex
+	hits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits[r.URL.Path]++
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/sitemap.xml": // an index: it lists other sitemaps
+			fmt.Fprintf(w, `<sitemapindex><sitemap><loc>http://%s/products.xml</loc></sitemap></sitemapindex>`, r.Host)
+		case "/products.xml":
+			for i := range 50 {
+				fmt.Fprintf(w, "<url><loc>http://%s/item/%d-a-shirt</loc></url>", r.Host, i)
+			}
+			fmt.Fprintf(w, "<url><loc>http://%s/terms</loc></url>", r.Host)
+		}
+	}))
+	defer srv.Close()
+	res := Run(context.Background(), Config{Seeds: []string{srv.URL + "/"}, Include: func(string) bool { return true }})
+	if res.Fetched != 7 || hits["/terms"] != 1 || hits["/item/2-a-shirt"] != 1 || hits["/item/3-a-shirt"] != 0 {
+		t.Errorf("fetched %d: %v", res.Fetched, hits)
 	}
 }
 
@@ -219,5 +291,33 @@ func TestCrawlIgnoresSeedsOutOfScope(t *testing.T) {
 	}
 	if _, err := url.Parse(s.URL); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Following a link with the user's cookies does what clicking it does, so
+// links that delete or change something are reported instead of followed.
+func TestCrawlLeavesActionsAlone(t *testing.T) {
+	var mu sync.Mutex
+	var hits []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, r.URL.RequestURI())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html")
+		if r.URL.Path == "/" {
+			fmt.Fprint(w, `<a href="/posts/1/delete">x</a><a href="/admin?action=remove&amp;id=3">x</a><a href="/cart/empty">x</a>
+<a href="/account/deactivate">x</a><a href="/logout">x</a><a href="/jump">x</a><a href="/posts/1">ok</a>`)
+		} else if r.URL.Path == "/jump" {
+			http.Redirect(w, r, "/users/7/delete", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+	res := Run(context.Background(), Config{Seeds: []string{srv.URL + "/", srv.URL + "/posts/9/delete"}, Include: func(string) bool { return true }})
+	sort.Strings(hits)
+	if got := strings.Join(hits, " "); got != "/ /jump /posts/1 /sitemap.xml" {
+		t.Errorf("fetched %s", got)
+	}
+	if len(res.Skipped) != 7 || res.Skipped[0] != srv.URL+"/posts/9/delete" || res.Pages != 3 {
+		t.Errorf("skipped %q, %d pages", res.Skipped, res.Pages)
 	}
 }

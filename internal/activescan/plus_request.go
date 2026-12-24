@@ -199,7 +199,7 @@ func (r *runner) checkHostHeader() {
 
 	viaHost := attack.Clone(context.Background())
 	viaHost.Host = forged
-	if f := r.dispatch(proxy.SerializeRequest(viaHost, r.reqBody), true); f != nil && f.StatusCode == r.base.StatusCode {
+	if f := r.dispatch(proxy.SerializeRequest(viaHost, r.reqBody)); f != nil && f.StatusCode == r.base.StatusCode {
 		if r.cfg.Scheme == "http" {
 			r.addAt(scanner.Low, "Arbitrary Host header accepted",
 				"The server answered Host: "+forged+" like its own name. If the site is meant to be reachable only internally, or restricts access by IP address, DNS rebinding can get around that through a visitor's browser; Host: localhost may also slip past weak access checks. See https://portswigger.net/web-security/host-header.",

@@ -402,7 +402,7 @@ func TestPlanSitePlusIncludesRequestsWithoutParameters(t *testing.T) {
 		t.Fatalf("without Plus, /about has nothing to probe: %d planned", len(p.Safe))
 	}
 	p := PlanSite(flows, func(string) bool { return true }, SiteOptions{Plus: true})
-	if len(p.Safe) != 1 || p.Safe[0] != flows[0] {
-		t.Fatalf("with Plus, want /about once and no static file, got %d", len(p.Safe))
+	if len(p.Safe) != 1 || p.Safe[0] != flows[1] {
+		t.Fatalf("with Plus, want the latest /about and no static file, got %d", len(p.Safe))
 	}
 }

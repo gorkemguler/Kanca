@@ -152,3 +152,29 @@ func TestActiveScanReadsCompressedResponses(t *testing.T) {
 	}
 	t.Fatalf("reflection behind gzip not found: %+v", findings)
 }
+
+// A browser asks for a page it has seen only if it changed. Repeated like that,
+// the request gets an empty answer, and everything that is always on the page
+// looks as if a probe had caused it.
+func TestScanAsksForWholePages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("id") == "1" && (r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != "") {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if r.Header.Get("Range") != "" || r.Header.Get("X-Kept") != "yes" {
+			t.Errorf("a probe was sent with the headers %v", r.Header)
+		}
+		fmt.Fprint(w, "<h1>What to do about: You have an error in your SQL syntax</h1>")
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	raw := "GET /help?id=1 HTTP/1.1\r\nHost: " + u.Host + "\r\nif-none-match: \"v1\"\r\nX-Kept: yes\r\nIf-Modified-Since: Thu, 24 Dec 2026 05:00:00 GMT\r\nRange: bytes=0-10\r\n\r\n"
+	findings, err := Run(context.Background(), Config{Scheme: "http", Host: u.Host, Raw: []byte(raw)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range findings {
+		t.Errorf("false alarm: %s: %s", f.Title, f.Detail)
+	}
+}
