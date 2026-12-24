@@ -36,3 +36,22 @@ func TestWriteReplacesOrLeavesAlone(t *testing.T) {
 		t.Errorf("temporary files were left behind: %v", left)
 	}
 }
+
+func TestWriteFollowsLinks(t *testing.T) {
+	file, link := filepath.Join(t.TempDir(), "real.json"), filepath.Join(t.TempDir(), "link.json")
+	if err := os.WriteFile(file, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(file, link); err != nil {
+		t.Skip("no links here:", err) // Windows wants a permission for them
+	}
+	if err := Write(link, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(file); string(got) != "new" {
+		t.Errorf("the file holds %q", got)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link was replaced: %v, %v", info, err)
+	}
+}

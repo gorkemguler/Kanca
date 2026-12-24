@@ -20,6 +20,11 @@ func Write(path string, data []byte) error {
 // WriteWith is Write for contents that write produces bit by bit. An error it
 // returns leaves the file as it was.
 func WriteWith(path string, write func(io.Writer) error) error {
+	// Where path is a link, as in a folder of synchronised settings, it is the
+	// file it points to that changes.
+	if file, err := filepath.EvalSymlinks(path); err == nil {
+		path = file
+	}
 	// A temporary file is created readable by the current user only.
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".kanca-*.tmp")
 	if err != nil {
