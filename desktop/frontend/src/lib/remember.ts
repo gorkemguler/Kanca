@@ -1,14 +1,21 @@
 import { createStore, Store, useStore } from "./store";
 
-const stores = new Map<string, Store<boolean>>();
+type Value = boolean | number;
+type Kind<T> = T extends boolean ? boolean : number;
 
-function remembered(key: string, initial: boolean): Store<boolean> {
+const stores = new Map<string, Store<Value>>();
+
+function parse(saved: string, initial: Value): Value {
+  return typeof initial === "number" ? Number(saved) || initial : saved === "true" || saved === "1";
+}
+
+function remembered(key: string, initial: Value): Store<Value> {
   let store = stores.get(key);
   if (!store) {
     let value = initial;
     try {
       const saved = localStorage.getItem(key);
-      if (saved !== null) value = saved === "true" || saved === "1";
+      if (saved !== null) value = parse(saved, initial);
     } catch {
       /* storage unavailable */
     }
@@ -20,9 +27,12 @@ function remembered(key: string, initial: boolean): Store<boolean> {
 
 /** useRemembered is useState for a preference that outlasts the app. All that use
  *  the same key share it. */
-export function useRemembered(key: string, initial: boolean): [boolean, (value: boolean) => void] {
-  const store = remembered(key, initial);
-  const set = (value: boolean) => {
+export function useRemembered<T extends Value>(
+  key: string,
+  initial: T
+): [Kind<T>, (value: Kind<T>) => void] {
+  const store = remembered(key, initial) as unknown as Store<Kind<T>>;
+  const set = (value: Kind<T>) => {
     store.set(value);
     try {
       localStorage.setItem(key, String(value));

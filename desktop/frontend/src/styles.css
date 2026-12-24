@@ -247,7 +247,7 @@ select:focus {
   position: sticky;
   top: 0;
   z-index: 1;
-  padding: 6px 8px;
+  padding: 6px;
   text-align: left;
   font-weight: 600;
   white-space: nowrap;
@@ -268,7 +268,7 @@ select:focus {
 }
 .vtable td {
   height: 25px;
-  padding: 0 8px;
+  padding: 0 6px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -291,7 +291,7 @@ select:focus {
   display: inline-block;
   width: 10px;
   height: 10px;
-  margin-left: 6px;
+  margin-right: 6px;
   border-radius: 5px;
 }
 .ws-out {
@@ -388,6 +388,24 @@ select:focus {
   width: 1px;
   background: var(--border);
 }
+.divider.drag {
+  position: relative;
+  outline: none;
+  cursor: col-resize;
+  touch-action: none;
+}
+/* What can be grabbed is wider than the line. */
+.divider.drag::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  inset: 0 -5px 0 -2px;
+}
+.divider.drag:hover,
+.divider.drag:active,
+.divider.drag:focus-visible {
+  background: var(--accent);
+}
 
 /* ---- generic layout helpers ---- */
 .row {
@@ -424,6 +442,20 @@ select:focus {
 }
 .pad {
   padding: 12px;
+}
+/* The end of a padded pane, in view wherever the pane is scrolled to. */
+.foot {
+  position: sticky;
+  bottom: -12px;
+  flex-wrap: wrap;
+  margin: 0 -12px -12px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+}
+.foot p {
+  flex: 0 0 100%;
+  margin: 0;
 }
 .dim {
   color: var(--text-dim);
@@ -646,7 +678,8 @@ a {
   line-height: 16px;
   vertical-align: 1px;
 }
-.results-table td > .ai-tag:first-child {
+.results-table td > .ai-tag:first-child,
+.vtable td > .ai-tag:first-child {
   margin-left: 0;
 }
 .ai-switch {

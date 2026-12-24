@@ -268,7 +268,7 @@ the [CLI](#quick-start--headless-cli) and prints the commands to connect.
 | Feature | What it does |
 | --- | --- |
 | **Intercepting proxy** | Terminates TLS with an on-the-fly per-host certificate signed by a local root CA, so HTTPS traffic can be inspected and modified. |
-| **HTTP history** | Every request/response is captured, with the full raw bytes of each side: search, sort by any column, filter by method, hidden status codes or to your targets only, and save filter presets. Tag flows with notes and highlight colours. Any flow can emit a CSRF proof-of-concept form. The latest 100,000 requests are kept, up to 1 GB. |
+| **HTTP history** | Every request/response is captured, with the full raw bytes of each side: search, sort by any column, filter by method, hidden status codes or to your targets only, and save filter presets. Tag flows with notes and highlight colours. Any flow can emit a CSRF proof-of-concept form. The latest 100,000 requests are kept, up to 1 GB. Drag the line between two panes, here and in the other tabs, to give one more room. |
 | **Interception queue** | Pause requests (and optionally responses), on every site or only on your targets, edit them, then forward or drop them. Editing the text around an uploaded file leaves the file intact, to the byte. |
 | **Repeater** | Take any request, tweak it freely, and resend it as many times as you like — each tab keeps its own send history, and a line diff compares a response with the previous send. |
 | **Comparer** | Compare any two texts side by side: two responses, two requests, or pasted payloads — load either side straight from a history flow. |

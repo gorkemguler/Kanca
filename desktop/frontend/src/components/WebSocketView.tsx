@@ -3,6 +3,7 @@ import { api, on, WSFrameView, WSPayload, WSSession } from "../lib/api";
 import { confirmAction } from "../lib/dialog";
 import { useRefresh } from "../lib/refresh";
 import { errText, plural } from "../lib/text";
+import Divider from "./Divider";
 import RawMessage from "./RawMessage";
 import VirtualTable, { Column } from "./VirtualTable";
 
@@ -113,7 +114,7 @@ export default function WebSocketView({ active }: { active: boolean }) {
           No WebSocket traffic captured yet.
         </VirtualTable>
       </div>
-      <div className="divider" />
+      <Divider name="websocket" />
       {sel ? (
         <Frames key={sel.id} session={sel} active={active} />
       ) : (

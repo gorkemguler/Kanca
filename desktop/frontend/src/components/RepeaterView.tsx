@@ -5,6 +5,7 @@ import { useRemembered } from "../lib/remember";
 import * as rep from "../lib/repeater";
 import { useStore } from "../lib/store";
 import DiffLines from "./DiffLines";
+import Divider from "./Divider";
 import RawMessage from "./RawMessage";
 
 /** What the Intruder needs to know of a request. */
@@ -186,7 +187,7 @@ function TabPane({ tab, onSendToIntruder }: { tab: rep.Tab } & Props) {
             onChange={(raw) => rep.editTab(tab.id, { raw })}
             onSubmit={send}
           />
-          <div className="divider" />
+          <Divider name="repeater" />
           <RawMessage
             title={"Response" + (flow?.respEncoding ? ` · decoded ${flow.respEncoding}` : "")}
             value={flow ? flow.error || flow.responseRaw : ""}

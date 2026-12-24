@@ -3,6 +3,7 @@ import { api, HeldItem, HeldView } from "../lib/api";
 import { changeIntercept, intercept, loadIntercept } from "../lib/intercept";
 import { useStore } from "../lib/store";
 import { errText } from "../lib/text";
+import Divider from "./Divider";
 import RawMessage from "./RawMessage";
 
 interface Props {
@@ -121,7 +122,7 @@ export default function InterceptView({ running }: Props) {
               </button>
             ))}
           </div>
-          <div className="divider" />
+          <Divider name="intercept" />
           <RawMessage
             title={
               <>

@@ -5,6 +5,7 @@ import { mergeHistory } from "../lib/history";
 import { useRefresh } from "../lib/refresh";
 import { useRemembered } from "../lib/remember";
 import { errText, plural, statusClass } from "../lib/text";
+import Divider from "./Divider";
 import FlowPane, { COLORS, scanEnded, TOOLS } from "./FlowPane";
 import VirtualTable, { Column } from "./VirtualTable";
 
@@ -13,33 +14,40 @@ const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const dim = () => "dim";
 
 const COLUMNS: Column<Entry>[] = [
-  { key: "id", title: "#", width: 56, className: dim, sort: (r) => r.id, cell: (r) => r.id },
+  { key: "id", title: "#", width: 50, className: dim, sort: (r) => r.id, cell: (r) => r.id },
   {
     key: "method",
     title: "Method",
-    width: 104,
+    width: 72,
     className: () => "method",
-    tip: (r) => r.comment || TOOLS[r.highlight ?? ""]?.title,
     sort: (r) => r.method,
-    cell: (r) => (
-      <>
-        {r.method}
-        <Mark entry={r} />
-      </>
-    ),
+    cell: (r) => r.method,
   },
   {
     key: "host",
     title: "Host",
+    grow: 3,
     tip: (r) => `${r.scheme}://${r.host}`,
     sort: (r) => r.host,
     cell: (r) => r.host,
   },
-  { key: "path", title: "Path", tip: (r) => r.path, sort: (r) => r.path, cell: (r) => r.path },
+  {
+    key: "path",
+    title: "Path",
+    grow: 4,
+    tip: (r) => [r.path, r.comment || TOOLS[r.highlight ?? ""]?.title].filter(Boolean).join("\n"),
+    sort: (r) => r.path,
+    cell: (r) => (
+      <>
+        <Mark entry={r} />
+        {r.path}
+      </>
+    ),
+  },
   {
     key: "status",
     title: "Status",
-    width: 62,
+    width: 58,
     className: (r) => (r.error ? "err-text" : statusClass(r.statusCode)),
     tip: (r) => r.error,
     sort: (r) => r.statusCode,
@@ -48,7 +56,7 @@ const COLUMNS: Column<Entry>[] = [
   {
     key: "length",
     title: "Length",
-    width: 70,
+    width: 62,
     className: dim,
     sort: (r) => r.length,
     cell: (r) => r.length,
@@ -56,19 +64,20 @@ const COLUMNS: Column<Entry>[] = [
   {
     key: "time",
     title: "Time",
-    width: 68,
+    width: 58,
     className: dim,
     sort: (r) => r.durationMs,
     cell: (r) => (r.inProgress ? "" : `${r.durationMs}ms`),
   },
 ];
 
+/** Mark shows which tool sent a request, or how the user marked it. */
 function Mark({ entry: { highlight = "", comment } }: { entry: Entry }) {
   if (TOOLS[highlight]) return <span className="ai-tag">{TOOLS[highlight].label}</span>;
   return (
     <>
       {COLORS.includes(highlight) && <span className="color-dot" style={{ background: highlight }} />}
-      {comment && <span className="dim"> *</span>}
+      {comment && <span className="dim">✎ </span>}
     </>
   );
 }
@@ -341,7 +350,7 @@ export default function HistoryView({
       )}
       {err && <p className="err-text pad">{err}</p>}
       <div className="split-h">
-        <div className="split-v" style={{ flex: "0 0 45%" }}>
+        <div className="split-v" style={{ flex: "0 0 48%" }}>
           <VirtualTable
             columns={COLUMNS}
             rows={rows}
@@ -356,7 +365,7 @@ export default function HistoryView({
                 : "Loading…"}
           </VirtualTable>
         </div>
-        <div className="divider" />
+        <Divider name="history" />
         {flow ? (
           <FlowPane
             key={flow.id}

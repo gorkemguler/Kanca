@@ -6,6 +6,7 @@ import { useRemembered } from "../lib/remember";
 import { createStore, useStore } from "../lib/store";
 import { onTarget } from "../lib/targets";
 import { errText } from "../lib/text";
+import Divider from "./Divider";
 import RawMessage from "./RawMessage";
 
 export const COLORS = ["red", "orange", "yellow", "green", "blue", "purple"];
@@ -240,7 +241,7 @@ export function Exchange({ flow }: { flow: FlowView }) {
       <RawMessage title="Request" value={flow.requestRaw}>
         {note(flow.reqTruncated)}
       </RawMessage>
-      <div className="divider" />
+      <Divider name="exchange" />
       <RawMessage
         title={`Response — ${status}` + (flow.respEncoding ? ` · decoded ${flow.respEncoding}` : "")}
         value={flow.error || flow.responseRaw}

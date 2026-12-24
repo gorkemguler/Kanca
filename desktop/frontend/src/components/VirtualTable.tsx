@@ -4,8 +4,9 @@ import { sortRows, visibleRows } from "../lib/rows";
 export interface Column<T> {
   key: string;
   title: string;
-  /** in pixels; the columns without one share the rest. */
+  /** in pixels; the columns without one share the rest, by grow. */
   width?: number;
+  grow?: number;
   cell: (row: T) => ReactNode;
   className?: (row: T) => string;
   tip?: (row: T) => string | undefined;
@@ -38,7 +39,7 @@ export default function VirtualTable<T>({
   children,
 }: Props<T>) {
   const box = useRef<HTMLDivElement>(null);
-  const [view, setView] = useState({ top: 0, height: 0 });
+  const [view, setView] = useState({ top: 0, height: 0, width: 0 });
   const [sort, setSort] = useState<{ key: string; down: boolean } | null>(null);
   const list = useMemo(() => {
     const by = columns.find((c) => c.key === sort?.key)?.sort;
@@ -64,7 +65,7 @@ export default function VirtualTable<T>({
       const i = current.current.findIndex((r) => id(r) === a.id);
       if (i >= 0) el.scrollTop = i * ROW + a.offset;
     }
-    setView({ top: el.scrollTop, height: el.clientHeight });
+    setView({ top: el.scrollTop, height: el.clientHeight, width: el.clientWidth });
   };
   useLayoutEffect(settle, [list]);
   useLayoutEffect(() => {
@@ -81,7 +82,7 @@ export default function VirtualTable<T>({
     const first = current.current[Math.floor(top / ROW)];
     atEnd.current = top + el.clientHeight > el.scrollHeight - ROW;
     anchor.current = top > 0 && first ? { id: id(first), offset: top % ROW } : null;
-    setView({ top, height: el.clientHeight });
+    setView({ top, height: el.clientHeight, width: el.clientWidth });
   };
 
   const sortBy = (key: string) => {
@@ -127,13 +128,16 @@ export default function VirtualTable<T>({
         <td colSpan={columns.length} style={{ height: n * ROW }} />
       </tr>
     );
-  const minWidth = columns.reduce((sum, c) => sum + (c.width ?? 100), 0);
+  const sum = (of: (c: Column<T>) => number) => columns.reduce((n, c) => n + of(c), 0);
+  const minWidth = sum((c) => c.width ?? 100);
+  const rest = Math.max(view.width, minWidth) - sum((c) => c.width ?? 0);
+  const shares = sum((c) => (c.width ? 0 : (c.grow ?? 1)));
   return (
     <div className="pane vtable" ref={box} tabIndex={0} onScroll={onScroll} onKeyDown={onKeyDown}>
       <table style={{ minWidth }} aria-rowcount={list.length}>
         <colgroup>
           {columns.map((c) => (
-            <col key={c.key} style={{ width: c.width }} />
+            <col key={c.key} style={{ width: c.width ?? (rest * (c.grow ?? 1)) / shares }} />
           ))}
         </colgroup>
         <thead>

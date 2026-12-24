@@ -15,6 +15,7 @@ import {
 import { askText, confirmAction, showError } from "../lib/dialog";
 import { useRemembered } from "../lib/remember";
 import { errText, plural, statusClass } from "../lib/text";
+import Divider from "./Divider";
 import { Exchange } from "./FlowPane";
 import type { Seed } from "./RepeaterView";
 import VirtualTable, { Column } from "./VirtualTable";
@@ -599,7 +600,8 @@ export default function IntruderView({ seed, clearSeed, onOpenInRepeater }: Prop
           ))}
         </div>
 
-        <div className="row">
+        <div className="row foot">
+          {error && <p className="err-text">{error}</p>}
           <button onClick={doPreview}>Preview</button>
           {!running ? (
             <button className="primary" onClick={start}>
@@ -626,7 +628,7 @@ export default function IntruderView({ seed, clearSeed, onOpenInRepeater }: Prop
           )}
           {preview && (
             <span className="pill">
-              {preview.positions} positions · {preview.requests} requests
+              {plural(preview.positions, "position")} · {plural(preview.requests, "request")}
               {preview.capped && " · capped"}
             </span>
           )}
@@ -636,10 +638,9 @@ export default function IntruderView({ seed, clearSeed, onOpenInRepeater }: Prop
             </span>
           )}
         </div>
-        {error && <div className="callout" style={{ borderLeftColor: "var(--err)" }}>{error}</div>}
       </div>
 
-      <div className="divider" />
+      <Divider name="intruder" />
       <div className="split-v" style={{ flex: 1 }}>
         <div className="toolbar">
           <b>Results</b>
