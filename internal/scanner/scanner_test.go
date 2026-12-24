@@ -1,7 +1,11 @@
 package scanner
 
 import (
+	"fmt"
 	"net/http"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gorkemguler/kanca/internal/proxy"
@@ -124,6 +128,83 @@ func TestSameIssueDifferentPathsNotDeduped(t *testing.T) {
 	}
 }
 
+// Every cookie counts, and a page is the same one whatever its query is.
+func TestWhatIsTheSameFinding(t *testing.T) {
+	s := New()
+	at := func(id int64, url string, cookies ...string) {
+		f := flow(id, "http", "example.com", http.Header{"Set-Cookie": cookies, "X-Content-Type-Options": {"nosniff"}})
+		f.URL = url
+		s.Inspect(f)
+	}
+	at(1, "http://example.com/p?id=1", "sid=1", "lang=tr")
+	at(2, "http://example.com/p?id=2", "sid=2")
+	at(3, "http://example.com/q", "sid=3")
+	var got []string
+	for _, f := range s.Findings() {
+		got = append(got, fmt.Sprint(f.FlowID, f.Detail[strings.LastIndexByte(f.Detail, ' '):]))
+	}
+	if want := []string{"1 sid", "1 lang", "3 sid"}; !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// Nor are they found again after a project was opened.
+	s.Restore(s.Findings())
+	at(4, "http://example.com/p?id=3", "lang=en")
+	if n := len(s.Findings()); n != 3 {
+		t.Fatalf("%d findings after a restore, want 3", n)
+	}
+}
+
+func TestVerdictsGoForOtherPages(t *testing.T) {
+	s := New()
+	next := int64(0)
+	// inspect captures one more page and returns the state of its finding.
+	inspect := func(h http.Header, body string) Status {
+		next++
+		f := flow(next, "http", "example.com", h)
+		f.URL = fmt.Sprintf("http://example.com/%d", next)
+		f.Response.Body = []byte(body)
+		s.Inspect(f)
+		fs := s.Findings()
+		return fs[len(fs)-1].Status
+	}
+	last := func() []int64 { fs := s.Findings(); return []int64{fs[len(fs)-1].ID} }
+	bare := http.Header{}
+
+	if st := inspect(bare, ""); st != "" {
+		t.Fatalf("the first is %q", st)
+	}
+	s.SetStatus(last(), StatusFalsePos)
+	if st := inspect(bare, ""); st != StatusFalsePos {
+		t.Fatalf("a dismissed problem came back as %q", st)
+	}
+	s.Restore(s.Findings())
+	if st := inspect(bare, ""); st != StatusFalsePos {
+		t.Fatalf("after a restore it came back as %q", st)
+	}
+	s.SetStatus(last(), StatusConfirmed)
+	if st := inspect(bare, ""); st != "" && st != StatusNew {
+		t.Fatalf("without a clear verdict it is %q", st)
+	}
+	var all []int64
+	for _, f := range s.Findings() {
+		all = append(all, f.ID)
+	}
+	s.SetStatus(all, StatusResolved)
+	if st := inspect(bare, ""); st != "" {
+		t.Fatalf("a resolved problem that is back is %q", st)
+	}
+
+	// A script on another page is another script.
+	script, js := http.Header{"X-Content-Type-Options": {"nosniff"}, "Content-Type": {"application/javascript"}}, "el.innerHTML = location.hash"
+	if st := inspect(script, js); st != "" {
+		t.Fatalf("the first script is %q", st)
+	}
+	s.SetStatus(last(), StatusFalsePos)
+	if st := inspect(script, js); st != "" {
+		t.Fatalf("the script of another page is %q", st)
+	}
+}
+
 func TestSetStatusWorkflow(t *testing.T) {
 	s := New()
 	h := http.Header{}
@@ -134,16 +215,90 @@ func TestSetStatusWorkflow(t *testing.T) {
 		t.Fatal("no findings to triage")
 	}
 	id := fs[0].ID
-	if !s.SetStatus(id, StatusConfirmed) {
+	if !s.SetStatus([]int64{id}, StatusConfirmed) {
 		t.Fatal("SetStatus(confirmed) failed")
 	}
 	if got := s.Findings()[0].Status; got != StatusConfirmed {
 		t.Fatalf("status = %q, want confirmed", got)
 	}
-	if s.SetStatus(id, "bogus") {
+	if s.SetStatus([]int64{id}, "bogus") {
 		t.Fatal("SetStatus accepted an invalid status")
 	}
-	if s.SetStatus(999999, StatusResolved) {
+	if s.SetStatus([]int64{999999}, StatusResolved) {
 		t.Fatal("SetStatus accepted an unknown ID")
+	}
+}
+
+func TestOnlyCompleteResponsesAreInspected(t *testing.T) {
+	s := New()
+	for name, f := range map[string]*proxy.Flow{
+		"in progress":  {ID: 1, Scheme: "https", Host: "a", URL: "https://a/", StatusCode: 200, InProgress: true},
+		"WebSocket":    {ID: 2, Scheme: "https", Host: "a", URL: "https://a/ws", StatusCode: 101},
+		"tunnel":       {ID: 3, Scheme: "https", Host: "a", URL: "https://a", StatusCode: 200, Method: "CONNECT"},
+		"failed":       {ID: 4, Scheme: "https", Host: "a", URL: "https://a/e", Error: "reset"},
+		"nothing back": {ID: 5, Scheme: "https", Host: "a", URL: "https://a/n"},
+	} {
+		s.Inspect(f)
+		s.Queue(f)
+		s.Wait()
+		if n := len(s.Findings()); n != 0 {
+			t.Fatalf("%s: %d findings", name, n)
+		}
+	}
+}
+
+func TestQueuedFlowsAreInspectedInTheBackground(t *testing.T) {
+	s := New()
+	block := make(chan struct{})
+	s.OnFinding(func(Finding) { <-block })
+	for id := int64(1); id <= 3; id++ {
+		s.Queue(&proxy.Flow{ID: id, Scheme: "http", Host: "a", URL: fmt.Sprintf("http://a/%d", id), StatusCode: 200})
+	}
+	close(block) // Queue returned although nothing could be reported yet
+	s.Wait()
+	if n := len(s.Findings()); n != 3 {
+		t.Fatalf("%d findings, want one per page", n)
+	}
+}
+
+// Findings of traffic that was cleared must not turn up afterwards.
+func TestClearForgetsWhatIsQueued(t *testing.T) {
+	s := New()
+	reached, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	s.OnFinding(func(Finding) { once.Do(func() { close(reached); <-resume }) })
+	for id := int64(1); id <= 50; id++ {
+		s.Queue(&proxy.Flow{ID: id, Scheme: "http", Host: "a", URL: fmt.Sprintf("http://a/%d", id), StatusCode: 200})
+	}
+	<-reached
+	s.Clear()
+	close(resume)
+	s.Wait()
+	if n := len(s.Findings()); n != 0 {
+		t.Fatalf("%d findings after Clear", n)
+	}
+}
+
+func TestRestoreKeepsFindingsAsTheyWere(t *testing.T) {
+	s := New()
+	s.OnFinding(func(Finding) { t.Error("a saved finding isn't new") })
+	s.Restore([]Finding{
+		{ID: 4, Severity: High, Title: "SQL injection", Host: "a:443", URL: "https://a/x", FlowID: 9, Source: "ai", Status: StatusConfirmed},
+		{Severity: Low, Title: "no ID", Host: "a"},
+		{ID: 4, Severity: Low, Title: "same ID", Host: "a"},
+	})
+	got := s.Findings()
+	if len(got) != 3 || got[0].ID != 4 || got[0].Source != "ai" || got[0].Status != StatusConfirmed || got[0].FlowID != 9 {
+		t.Fatalf("restored %+v", got)
+	}
+	if got[1].ID != 5 || got[2].ID != 6 {
+		t.Fatalf("IDs %d and %d, want new ones", got[1].ID, got[2].ID)
+	}
+	if s.Add(Finding{Severity: High, Title: "SQL injection", Host: "a:443", URL: "https://a/x"}) {
+		t.Fatal("a saved finding was added again")
+	}
+	s.OnFinding(nil)
+	if !s.Add(Finding{Severity: High, Title: "new", Host: "a"}) || s.Findings()[3].ID != 7 {
+		t.Fatalf("a new finding should get the next ID: %+v", s.Findings())
 	}
 }

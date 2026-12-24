@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/gorkemguler/kanca/internal/proxy"
@@ -94,5 +95,65 @@ func TestDOMXSSOnePerSinkKind(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("expected one innerHTML finding across repeats, got %d", n)
+	}
+}
+
+func domSinksIn(js string) []string {
+	var out []string
+	for _, c := range domXSS(htmlFlow("<script>" + js + "</script>")) {
+		out = append(out, strings.TrimSuffix(strings.TrimPrefix(c.title, "Potential DOM-based XSS ("), ")"))
+	}
+	return out
+}
+
+func TestDOMXSSFindsWhatReachesASink(t *testing.T) {
+	for js, want := range map[string]string{
+		`el.innerHTML = decodeURIComponent(location.hash.slice(1));`:                   "innerHTML",
+		`el.innerHTML += "<p>" + document.referrer + "</p>"`:                           "innerHTML",
+		"el.innerHTML = `<b>${window.location.hash}</b>`;":                             "innerHTML",
+		"el.innerHTML = '<b>' +\n   location.search +\n   '</b>'":                      "innerHTML",
+		`node.outerHTML=window.name`:                                                   "outerHTML",
+		`x.insertAdjacentHTML('beforeend', document.URL)`:                              "insertAdjacentHTML",
+		`document.write("<img src='" + location.search + "'>")`:                        "document.write",
+		`eval(localStorage.getItem("code"))`:                                           "eval",
+		`new Function(location.hash.substr(1))()`:                                      "new Function",
+		`$('#out').html(location.hash)`:                                                "jQuery HTML sink",
+		`jQuery("#out").show().append(unescape(window.location))`:                      "jQuery HTML sink",
+		`$el.prepend(document.cookie)`:                                                 "jQuery HTML sink",
+		`location.href = new URLSearchParams(location.search).get("next")`:             "location assignment",
+		`location.replace(decodeURIComponent(location.hash.slice(1)))`:                 "location assignment",
+		`var n=new URLSearchParams(window.location.search).get('n');if(n){location=n}`: "location assignment",
+		`const p = new URLSearchParams(location.search); const name = p.get("name");
+		 greeting.innerHTML = "Hi " + name;`: "innerHTML",
+	} {
+		if got := domSinksIn(js); len(got) != 1 || got[0] != want {
+			t.Errorf("%s\n\tfound %q, want %q", js, got, want)
+		}
+	}
+}
+
+func TestDOMXSSLeavesOrdinaryCodeAlone(t *testing.T) {
+	for _, js := range []string{
+		`window.location.href = "/login";`,
+		`location = "/done"`,
+		`setTimeout(() => { window.location.href = window.location.origin + "/x" + location.search }, 100)`,
+		`location.href = location.pathname + "?page=2";`,
+		`window.location = document.referrer;`,
+		`if (location.href == "/a") { el.innerHTML = "" }`,
+		`if (el.innerHTML == location.hash) go()`,
+		`params.append("next", window.location.href); data.append('url', location.pathname);`,
+		`list.append(item); window.location.reload();`,
+		`a.innerHTML=b,location.hash="x";`,
+		`el.innerHTML = "read location.hash in the docs"; track(location.hash);`,
+		`card.innerHTML = "<p>" + user.location + "</p>"; row.innerHTML = tmpl({location: city});`,
+		`var page = location.pathname; el.innerHTML = "<b>" + total + "</b>";`,
+		`var u = location.search; u = "fixed"; el.innerHTML = u;`,
+		`$('#menu').append('<li>One</li>'); $(window).on("hashchange", function () { show(location.hash) })`,
+		`evaluate(location.hash); medieval(location.hash);`,
+		`location.href.replace("a", location.hash)`,
+	} {
+		if got := domSinksIn(js); len(got) != 0 {
+			t.Errorf("%s\n\treported as %q", js, got)
+		}
 	}
 }

@@ -70,7 +70,7 @@ func main() {
 	findings := scanner.New()
 	store.Subscribe(func(id int64) {
 		if f, ok := store.Get(id); ok {
-			findings.Inspect(f)
+			findings.Queue(f)
 		}
 	})
 	scopeHosts, err := scope.ParseAll(strings.Split(*scopeArg, ","))

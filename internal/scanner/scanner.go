@@ -6,7 +6,10 @@
 package scanner
 
 import (
+	"log"
+	"net/http"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -55,12 +58,29 @@ type Scanner struct {
 	seq      int64
 	seen     map[string]bool
 	findings []*Finding
+	// verdicts holds the triage state of problems whose findings all have the
+	// same one, by issueKey.
+	verdicts map[string]Status
 	onFind   func(Finding)
+	// epoch counts how often the findings were cleared or replaced. What was
+	// queued before that belongs to traffic that is gone.
+	epoch int
+
+	queue   []queued
+	working bool       // a goroutine is going through the queue
+	idle    *sync.Cond // signals that it is done
+}
+
+type queued struct {
+	flow  *proxy.Flow
+	epoch int
 }
 
 // New returns an empty scanner.
 func New() *Scanner {
-	return &Scanner{seen: make(map[string]bool)}
+	s := &Scanner{seen: make(map[string]bool)}
+	s.idle = sync.NewCond(&s.mu)
+	return s
 }
 
 // OnFinding registers a callback fired once per newly recorded finding.
@@ -75,33 +95,105 @@ type candidate struct {
 	sev    Severity
 	title  string
 	detail string
+	// page says that it is about the content of this page. Others are about how
+	// the site is set up.
+	page bool
+}
+
+// Queue has f inspected in the background, so whoever captured it doesn't wait
+// for the checks. Flows are inspected in the order they were queued.
+func (s *Scanner) Queue(f *proxy.Flow) {
+	if !inspectable(f) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.queue = append(s.queue, queued{f, s.epoch})
+	if !s.working {
+		s.working = true
+		go s.work()
+	}
+}
+
+// Wait returns once everything queued so far has been inspected.
+func (s *Scanner) Wait() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.working {
+		s.idle.Wait()
+	}
+}
+
+// work inspects what is queued and ends when nothing is left.
+func (s *Scanner) work() {
+	for {
+		s.mu.Lock()
+		if len(s.queue) == 0 {
+			s.working = false
+			s.idle.Broadcast()
+			s.mu.Unlock()
+			return
+		}
+		batch := s.queue
+		s.queue = nil
+		s.mu.Unlock()
+		for _, q := range batch {
+			s.inspect(q.flow, q.epoch)
+		}
+	}
+}
+
+// inspectable reports whether f is a complete response to a request. A tunnel
+// or a WebSocket handshake has no content that the checks are about.
+func inspectable(f *proxy.Flow) bool {
+	return f != nil && f.Error == "" && !f.InProgress && f.StatusCode >= 200 && f.Method != http.MethodConnect
 }
 
 // Inspect runs the passive checks against a completed flow and records any new
-// findings (deduplicated per severity + title + host + URL, so the same issue
-// on two paths records two findings).
+// findings: one for each problem on each page, whatever the page's query is.
 func (s *Scanner) Inspect(f *proxy.Flow) {
-	if f == nil || f.Error != "" || f.StatusCode == 0 {
+	if !inspectable(f) {
 		return
 	}
+	s.mu.Lock()
+	epoch := s.epoch
+	s.mu.Unlock()
+	s.inspect(f, epoch)
+}
+
+func (s *Scanner) inspect(f *proxy.Flow, epoch int) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("scanner: panic inspecting %s: %v\n%s", f.URL, r, debug.Stack())
+		}
+	}()
 	cands := runChecks(f)
 	if len(cands) == 0 {
 		return
 	}
-	host := hostOnly(f.Host)
 
 	s.mu.Lock()
+	if s.epoch != epoch {
+		s.mu.Unlock()
+		return
+	}
 	var fresh []Finding
 	for _, c := range cands {
-		key := dedupKey(c.sev, c.title, host, f.URL)
+		fnd := &Finding{
+			Severity: c.sev, Title: c.title, Detail: c.detail,
+			Host: f.Host, URL: f.URL, FlowID: f.ID,
+		}
+		key := pageKey(*fnd)
 		if s.seen[key] {
 			continue
 		}
 		s.seen[key] = true
 		s.seq++
-		fnd := &Finding{
-			ID: s.seq, Severity: c.sev, Title: c.title, Detail: c.detail,
-			Host: f.Host, URL: f.URL, FlowID: f.ID,
+		fnd.ID = s.seq
+		// What the user decided about a site's set-up goes for its other pages
+		// too, unless it was resolved: then it is back.
+		if st := s.verdicts[issueKey(*fnd)]; !c.page && st != StatusResolved {
+			fnd.Status = st
 		}
 		s.findings = append(s.findings, fnd)
 		fresh = append(fresh, *fnd)
@@ -121,8 +213,7 @@ func (s *Scanner) Inspect(f *proxy.Flow) {
 // list and fires OnFinding. The finding's ID is assigned here. It returns
 // false when a matching finding (same severity, title, host and URL) already exists.
 func (s *Scanner) Add(f Finding) bool {
-	host := hostOnly(f.Host)
-	key := dedupKey(f.Severity, f.Title, host, f.URL)
+	key := dedupKey(f)
 
 	s.mu.Lock()
 	if s.seen[key] {
@@ -154,38 +245,88 @@ func (s *Scanner) Findings() []Finding {
 	return out
 }
 
-// SetStatus moves a finding through the triage workflow. Empty status means
-// "new". It returns false for unknown IDs or invalid statuses.
-func (s *Scanner) SetStatus(id int64, st Status) bool {
+// SetStatus moves findings through the triage workflow. Empty status means
+// "new". It returns false for an invalid status or when it doesn't know any of
+// them.
+func (s *Scanner) SetStatus(ids []int64, st Status) bool {
 	switch st {
 	case "", StatusNew, StatusConfirmed, StatusResolved, StatusFalsePos:
 	default:
 		return false
 	}
+	want := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	known := false
 	for _, f := range s.findings {
-		if f.ID == id {
+		if want[f.ID] {
 			f.Status = st
-			return true
+			known = true
 		}
 	}
-	return false
+	s.judge()
+	return known
 }
 
-// dedupKey identifies "the same issue": severity + title + host + URL, so the
-// same missing header on two different paths records two findings instead of
-// collapsing into one.
-func dedupKey(sev Severity, title, host, url string) string {
-	return string(sev) + "|" + title + "|" + host + "|" + url
+// judge works out which problems have the same verdict everywhere.
+func (s *Scanner) judge() {
+	s.verdicts = make(map[string]Status)
+	for _, f := range s.findings {
+		key := issueKey(*f)
+		if st, known := s.verdicts[key]; known && st != f.Status {
+			s.verdicts[key] = StatusNew
+		} else {
+			s.verdicts[key] = f.Status
+		}
+	}
+}
+
+// issueKey identifies a problem of a host, wherever it was found there.
+func issueKey(f Finding) string {
+	return string(f.Severity) + "|" + f.Title + "|" + hostOnly(f.Host) + "|" + f.Detail
+}
+
+// pageKey identifies what a passive check found on a page.
+func pageKey(f Finding) string {
+	page, _, _ := strings.Cut(f.URL, "?")
+	return issueKey(f) + "|" + page
+}
+
+// dedupKey identifies what a scan or an assistant found: it words the same
+// issue differently each time, with a time it measured for example.
+func dedupKey(f Finding) string {
+	return string(f.Severity) + "|" + f.Title + "|" + hostOnly(f.Host) + "|" + f.URL
 }
 
 // Clear discards all findings and dedup state.
-func (s *Scanner) Clear() {
+func (s *Scanner) Clear() { s.Restore(nil) }
+
+// Restore replaces all findings with ones saved earlier, as they were: with
+// their source and triage state. Subscribers aren't notified.
+func (s *Scanner) Restore(saved []Finding) {
 	s.mu.Lock()
-	s.findings = nil
-	s.seen = make(map[string]bool)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	s.epoch++
+	s.queue = nil
+	s.findings = make([]*Finding, 0, len(saved))
+	s.seen = make(map[string]bool, len(saved))
+	ids := make(map[int64]bool, len(saved))
+	for _, f := range saved {
+		s.seq = max(s.seq, f.ID)
+	}
+	for _, f := range saved {
+		if f.ID <= 0 || ids[f.ID] {
+			s.seq++
+			f.ID = s.seq
+		}
+		ids[f.ID] = true
+		s.seen[dedupKey(f)], s.seen[pageKey(f)] = true, true
+		s.findings = append(s.findings, &f)
+	}
+	s.judge()
 }
 
 var versionRe = regexp.MustCompile(`\d+(\.\d+)+`)
@@ -198,41 +339,41 @@ func runChecks(f *proxy.Flow) []candidate {
 	isHTTPS := f.Scheme == "https"
 
 	if h.Get("X-Content-Type-Options") == "" {
-		out = append(out, candidate{Low, "Missing X-Content-Type-Options",
-			"Response has no 'X-Content-Type-Options: nosniff'; browsers may MIME-sniff the body."})
+		out = append(out, candidate{sev: Low, title: "Missing X-Content-Type-Options",
+			detail: "Response has no 'X-Content-Type-Options: nosniff'; browsers may MIME-sniff the body."})
 	}
 	if isHTML && h.Get("Content-Security-Policy") == "" {
-		out = append(out, candidate{Medium, "Missing Content-Security-Policy",
-			"HTML response has no Content-Security-Policy header, weakening XSS mitigation."})
+		out = append(out, candidate{sev: Medium, title: "Missing Content-Security-Policy",
+			detail: "HTML response has no Content-Security-Policy header, weakening XSS mitigation."})
 	}
 	if isHTML && h.Get("X-Frame-Options") == "" &&
 		!strings.Contains(strings.ToLower(h.Get("Content-Security-Policy")), "frame-ancestors") {
-		out = append(out, candidate{Low, "Missing clickjacking protection",
-			"No X-Frame-Options and no CSP frame-ancestors directive; page may be framed."})
+		out = append(out, candidate{sev: Low, title: "Missing clickjacking protection",
+			detail: "No X-Frame-Options and no CSP frame-ancestors directive; page may be framed."})
 	}
 	if isHTTPS && h.Get("Strict-Transport-Security") == "" {
-		out = append(out, candidate{Medium, "Missing HSTS",
-			"HTTPS response has no Strict-Transport-Security header."})
+		out = append(out, candidate{sev: Medium, title: "Missing HSTS",
+			detail: "HTTPS response has no Strict-Transport-Security header."})
 	}
 	for _, c := range h.Values("Set-Cookie") {
 		lc := strings.ToLower(c)
 		if !strings.Contains(lc, "httponly") {
-			out = append(out, candidate{Low, "Cookie without HttpOnly",
-				"A Set-Cookie is missing the HttpOnly flag: " + cookieName(c)})
+			out = append(out, candidate{sev: Low, title: "Cookie without HttpOnly",
+				detail: "A Set-Cookie is missing the HttpOnly flag: " + cookieName(c)})
 		}
 		if isHTTPS && !strings.Contains(lc, "secure") {
-			out = append(out, candidate{Low, "Cookie without Secure",
-				"A Set-Cookie over HTTPS is missing the Secure flag: " + cookieName(c)})
+			out = append(out, candidate{sev: Low, title: "Cookie without Secure",
+				detail: "A Set-Cookie over HTTPS is missing the Secure flag: " + cookieName(c)})
 		}
 	}
 	if acao := h.Get("Access-Control-Allow-Origin"); acao == "*" {
-		out = append(out, candidate{Info, "Permissive CORS",
-			"Access-Control-Allow-Origin is '*', allowing any origin to read responses."})
+		out = append(out, candidate{sev: Info, title: "Permissive CORS",
+			detail: "Access-Control-Allow-Origin is '*', allowing any origin to read responses."})
 	}
 	for _, hdr := range []string{"Server", "X-Powered-By", "X-AspNet-Version"} {
 		if v := h.Get(hdr); v != "" && versionRe.MatchString(v) {
-			out = append(out, candidate{Info, "Version disclosure via " + hdr,
-				hdr + " header reveals software version: " + v})
+			out = append(out, candidate{sev: Info, title: "Version disclosure via " + hdr,
+				detail: hdr + " header reveals software version: " + v})
 		}
 	}
 	out = append(out, domXSS(f)...)
